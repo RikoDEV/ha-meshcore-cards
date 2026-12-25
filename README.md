@@ -194,6 +194,7 @@ The **Settings** tab stores the same preferences per browser (in `localStorage`)
 - **Channels** come from the integration's `get_channels` service and from `binary_sensor.meshcore_*_ch_*_messages` entities.
 - **Direct chats** come from `binary_sensor.meshcore_*_<pubkey>_messages` entities and from `contacts:`.
 - **Add a channel** with **+** in the chat list, or edit the list under **Settings → Channels** and choose **Apply to device**.
+- **Private channels:** a `#name` channel takes its key from the name, so anyone can join it. Any other name is private: enter its 32-character key to join, or leave the key empty to create one with a random key. Administrators can read a key back with **Show key** under **Settings → Channels**.
 - **Region scope:** each channel header has a scope picker. Pick or add a scope (for example `#region`) to send that channel's messages as a region-scoped flood.
 - **Close a chat** with **×**. It comes back when a new message arrives, or through "Show hidden chats".
 - **Send an advert** (flood or zero-hop) with the antenna button.
@@ -229,9 +230,9 @@ The toggle at the top right of a chat hides these lines; confirmed messages then
 
 ### Nodes, Console and Settings
 
-- **Nodes** lists every discovered node with its type and online state. Selecting one opens its details, including a map when it reports a position.
+- **Nodes** lists every discovered node with its type and online state. Selecting one opens its details, including a map when it reports a position. **Trace route** shows each hop with its SNR and the round-trip time, for contacts saved on the companion.
 - **Console** runs companion commands (`get_bat`, `send_advert`, `set_channel …`) and shows the response. Click a command in the list to prefill it.
-- **Settings** has five tabs: **General** (preferences), **Device** (name, radio, location, time sync), **Channels**, **Contacts** and **About**.
+- **Settings** has five tabs: **General** (preferences), **Device** (name, radio, duty cycle, location, path hash mode, auto-add, telemetry permissions, time sync, reboot), **Channels**, **Contacts** and **About**. **Device** reads its values from the companion, which needs an administrator account, and leaves out settings your firmware does not report: RX gain and CAD need companion firmware 1.18 or newer. It also shows the remaining mesh credits under the Governed traffic policy, and **Contacts** can be searched, and pruned of contacts not heard for a number of days, both those saved on the device and those only discovered. Pruning the device keeps favourites, pinned contacts and nodes with their own sensors.
 
 ### Narrow screens
 
@@ -272,7 +273,7 @@ What to know:
 
 ## Repeater card
 
-Shows one repeater in three tabs: **Information** (stat tiles, history charts, neighbours), **Settings** and **Console**.
+Shows one repeater in three tabs: **Information** (stat tiles, history charts, and a map of neighbours with the SNR on each link), **Settings** and **Console**. The console works like the companion's: click a command to prefill it, and each one shows its status and reply.
 
 ### Options
 
@@ -312,14 +313,23 @@ The `stats` and `charts` shown are the defaults.
 | `nb_sent` / `nb_recv` | Packets sent / received | |
 | `sent_flood` / `sent_direct` | Flood / direct packets sent | |
 | `recv_flood` / `recv_direct` | Flood / direct packets received | |
-| `full_evts` | Full events | |
-| `direct_dups` | Direct duplicates | |
+| `direct_dups` / `flood_dups` | Direct / flood duplicates | |
+| `recv_errors` | Receive errors | |
+| `full_evts` | Error flags since the last reboot: packet pool full, CAD timeout, RX start timeout | |
+| `rx_airtime` | RX airtime | min |
+| `airtime_utilization` / `rx_airtime_utilization` | TX / RX utilization | % |
+| `nb_sent_rate`, `nb_recv_rate`, `sent_flood_rate`, `sent_direct_rate`, `recv_flood_rate`, `recv_direct_rate`, `direct_dups_rate`, `flood_dups_rate`, `recv_errors_rate` | Rate of the matching counter | msg/min |
+| `out_path_len` | Hops from the companion to the repeater | hops |
+| `request_successes` / `request_failures` | Requests to the repeater that succeeded / failed | |
+| `temperature`, `humidity`, `barometer`, `illuminance`, `voltage`, `current`, `power` | Telemetry sensors (`ch<N>_<type>`); the lowest channel is used | from the sensor |
 
 A metric is only available when meshcore-ha exposes the matching `sensor.meshcore_<pubkey>_*` entity for that repeater.
 
+With meshcore-ha 3.0.5 or newer the card also shows the repeater's firmware version, whether an update is available, and a button that asks the repeater for its version again.
+
 ## Theming
 
-Everything follows the active Home Assistant theme through its CSS variables (`--primary-color`, `--card-background-color`, `--primary-text-color` and so on). Light, dark and custom themes work without configuration. Cards use the theme's `--ha-card-border-radius` and `--ha-card-box-shadow`; the panel's app bar uses `--app-header-background-color` and `--app-header-text-color`.
+Forms, buttons, tabs, alerts, notifications and both visual editors are Home Assistant's own elements, so they look like the rest of your dashboard. Everything follows the active Home Assistant theme through its CSS variables (`--primary-color`, `--card-background-color`, `--primary-text-color` and so on). Light, dark and custom themes work without configuration. Cards use the theme's `--ha-card-border-radius` and `--ha-card-box-shadow`; the panel's app bar uses `--app-header-background-color` and `--app-header-text-color`.
 
 ## Troubleshooting
 

@@ -24,6 +24,8 @@
  *     - airtime
  *     - tx_queue_len
  *     - noise_floor
+ *     - temperature             # telemetry sensor (ch<N>_temperature), if any
+ *                               # (all metric keys are listed in the README)
  *
  *   stats:                       # optional override of stat-tile order
  *     - battery_percentage
@@ -57,7 +59,28 @@ if (!customElements.get("home-assistant")) {
   ]);
 }
 
-const REPEATER_CARD_VERSION = "1.1.0";
+// The ?v= of this file also busts the cache of the shared module.
+const {
+  CONSOLE_STYLE,
+  NATIVE_STYLE,
+  NativeCardEditor,
+  button,
+  commandList,
+  field,
+  hydrate,
+  iconButton,
+  loadNative,
+  notify,
+  onCommandPick,
+  onTab,
+  renderConsoleEntries,
+  setField,
+  tabs,
+} = await import(
+  new URL(`meshcore-native.js${new URL(import.meta.url).search}`, import.meta.url)
+);
+
+const REPEATER_CARD_VERSION = "1.2.0";
 console.info(
   `%c MESHCORE-REPEATER-CARD %c v${REPEATER_CARD_VERSION} `,
   "color:#fff;background:#1976d2;font-weight:700;padding:2px 4px;border-radius:3px 0 0 3px",
@@ -86,9 +109,60 @@ const STAT_META = {
   sent_direct: { label: "Direct sent", unit: "", icon: "↑" },
   recv_flood: { label: "Flood recv", unit: "", icon: "↓" },
   recv_direct: { label: "Direct recv", unit: "", icon: "↓" },
-  full_evts: { label: "Full events", unit: "", icon: "⚠" },
+  full_evts: { label: "Error flags", unit: "", icon: "⚠" },
   direct_dups: { label: "Direct dups", unit: "", icon: "♻" },
+  flood_dups: { label: "Flood dups", unit: "", icon: "♻" },
+  recv_errors: { label: "Receive errors", unit: "", icon: "⚠" },
+  rx_airtime: { label: "RX airtime", unit: "min", icon: "📡" },
+  airtime_utilization: { label: "TX utilization", unit: "%", icon: "📡" },
+  rx_airtime_utilization: { label: "RX utilization", unit: "%", icon: "📡" },
+  nb_sent_rate: { label: "Sent rate", unit: "msg/min", icon: "↑" },
+  nb_recv_rate: { label: "Recv rate", unit: "msg/min", icon: "↓" },
+  sent_flood_rate: { label: "Flood sent rate", unit: "msg/min", icon: "↑" },
+  sent_direct_rate: { label: "Direct sent rate", unit: "msg/min", icon: "↑" },
+  recv_flood_rate: { label: "Flood recv rate", unit: "msg/min", icon: "↓" },
+  recv_direct_rate: { label: "Direct recv rate", unit: "msg/min", icon: "↓" },
+  direct_dups_rate: { label: "Direct dups rate", unit: "msg/min", icon: "♻" },
+  flood_dups_rate: { label: "Flood dups rate", unit: "msg/min", icon: "♻" },
+  recv_errors_rate: { label: "Recv error rate", unit: "msg/min", icon: "⚠" },
+  out_path_len: { label: "Path length", unit: "hops", icon: "🧭" },
+  request_successes: { label: "Requests OK", unit: "", icon: "✓" },
+  request_failures: { label: "Requests failed", unit: "", icon: "✕" },
+  // Telemetry sensors, named `ch<N>_<type>` by meshcore-ha.
+  temperature: { label: "Temperature", unit: "°C", icon: "🌡" },
+  humidity: { label: "Humidity", unit: "%", icon: "💧" },
+  barometer: { label: "Pressure", unit: "hPa", icon: "🌬" },
+  illuminance: { label: "Illuminance", unit: "lx", icon: "☀" },
+  voltage: { label: "Sensor voltage", unit: "V", icon: "⚡" },
+  current: { label: "Current", unit: "mA", icon: "⚡" },
+  power: { label: "Power", unit: "W", icon: "⚡" },
 };
+
+const TELEMETRY_KEYS = [
+  "temperature",
+  "humidity",
+  "barometer",
+  "illuminance",
+  "voltage",
+  "current",
+  "power",
+];
+
+// Metrics meshcore-ha also creates for tracked clients and other nodes, so
+// they do not prove that a device is a repeater.
+const SHARED_KEYS = new Set([
+  ...TELEMETRY_KEYS,
+  "out_path_len",
+  "request_successes",
+  "request_failures",
+]);
+
+// Bits of the repeater's latching error flags; only a reboot clears them.
+const ERROR_FLAGS = [
+  [1, "Packet pool full"],
+  [2, "CAD timeout"],
+  [4, "RX start timeout"],
+];
 
 const DEFAULT_STAT_KEYS = [
   "battery_percentage",
@@ -108,40 +182,33 @@ const DEFAULT_CHART_KEYS = [
 
 const STYLE = `
   :host {
-    --bg: var(--card-background-color, #161a1d);
-    --bg2: rgba(255,255,255,0.04);
-    --border: var(--divider-color, #2a3038);
-    --text: var(--primary-text-color, #e2e8f0);
-    --text2: var(--secondary-text-color, #94a3b8);
-    --text3: rgba(148,163,184,0.6);
-    --accent: var(--primary-color, #38bdf8);
-    --online: #4ade80;
-    --offline: #475569;
-    --warn: #f97316;
-    --danger: #ef4444;
-    font-family: 'Inter', 'Segoe UI', system-ui, sans-serif;
+    --bg: var(--card-background-color);
+    --bg2: var(--secondary-background-color);
+    --border: var(--divider-color);
+    --text: var(--primary-text-color);
+    --text2: var(--secondary-text-color);
+    --text3: var(--secondary-text-color);
+    --accent: var(--primary-color);
+    --online: var(--success-color);
+    --offline: var(--disabled-text-color);
+    --warn: var(--warning-color);
+    --danger: var(--error-color);
+    font-family: var(--ha-font-family-body, Roboto, sans-serif);
     display: block;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
 
-  .card {
-    position: relative;
-    background: var(--bg);
-    border-radius: 12px;
-    border: 1px solid var(--border);
-    overflow: hidden;
-  }
+  .card { overflow: hidden; }
 
   .header {
     display: flex; align-items: center; gap: 12px;
     padding: 14px 16px;
     border-bottom: 1px solid var(--border);
-    background: var(--bg2);
   }
   .icon {
     width: 40px; height: 40px;
     border-radius: 50%;
-    background: rgba(56,189,248,0.15);
+    background: color-mix(in srgb, var(--primary-color) 15%, transparent);
     color: var(--accent);
     display: flex; align-items: center; justify-content: center;
     font-size: 18px; font-weight: 800;
@@ -159,19 +226,19 @@ const STYLE = `
   .icon .dot.online { background: var(--online); }
   .meta { flex: 1; min-width: 0; }
   .meta .name {
-    color: var(--text); font-size: 15px; font-weight: 700;
+    color: var(--text); font-size: 15px; font-weight: var(--ha-font-weight-medium, 500);
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
   .meta .sub {
-    color: var(--text3); font-size: 11px; margin-top: 2px;
-    font-family: ui-monospace, "JetBrains Mono", monospace;
+    color: var(--text3); font-size: var(--ha-font-size-s, 12px); margin-top: 2px;
+    font-family: var(--ha-font-family-code, monospace);
   }
   .selector {
     background: var(--bg);
     border: 1px solid var(--border);
     border-radius: 6px;
     color: var(--text);
-    font-size: 12px;
+    font-size: var(--ha-font-size-s, 12px);
     font-family: inherit;
     padding: 5px 8px;
     cursor: pointer;
@@ -187,7 +254,6 @@ const STYLE = `
     padding: 12px;
   }
   .stat {
-    background: var(--bg2);
     border: 1px solid var(--border);
     border-radius: 8px;
     padding: 8px 10px;
@@ -195,21 +261,19 @@ const STYLE = `
   }
   .stat .label {
     color: var(--text3);
-    font-size: 10px;
-    font-weight: 600;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
+    font-size: var(--ha-font-size-s, 12px);
+    font-weight: var(--ha-font-weight-medium, 500);
     display: flex; align-items: center; gap: 4px;
   }
   .stat .value {
     color: var(--text);
     font-size: 18px;
-    font-weight: 700;
+    font-weight: var(--ha-font-weight-medium, 500);
     line-height: 1.1;
   }
   .stat .unit {
     color: var(--text3);
-    font-size: 11px;
+    font-size: var(--ha-font-size-s, 12px);
     font-weight: 500;
     margin-left: 2px;
   }
@@ -225,7 +289,6 @@ const STYLE = `
     padding: 0 12px 12px;
   }
   .chart {
-    background: var(--bg2);
     border: 1px solid var(--border);
     border-radius: 8px;
     padding: 10px 12px;
@@ -235,45 +298,44 @@ const STYLE = `
     margin-bottom: 6px;
   }
   .chart .head .label {
-    color: var(--text2); font-size: 11px; font-weight: 700;
-    letter-spacing: 0.04em; text-transform: uppercase;
+    color: var(--text2); font-size: var(--ha-font-size-s, 12px); font-weight: var(--ha-font-weight-medium, 500);
   }
   .chart .head .last {
-    color: var(--text); font-size: 13px; font-weight: 700;
+    color: var(--text); font-size: var(--ha-font-size-m, 14px); font-weight: var(--ha-font-weight-medium, 500);
   }
   .chart { position: relative; }
   .chart svg { width: 100%; height: 60px; display: block; cursor: crosshair; }
   .chart .axis {
     display: flex; justify-content: space-between;
-    color: var(--text3); font-size: 10px; margin-top: 3px;
+    color: var(--text3); font-size: var(--ha-font-size-s, 12px); margin-top: 3px;
   }
   .chart.empty {
-    color: var(--text3); font-size: 12px;
+    color: var(--text3); font-size: var(--ha-font-size-s, 12px);
     display: flex; align-items: center; justify-content: center;
     min-height: 84px;
   }
   .chart-tip {
     position: absolute;
-    background: var(--bg, #161a1d);
-    border: 1px solid var(--border, #2a3038);
+    background: var(--bg);
+    border: 1px solid var(--border);
     border-radius: 6px;
     padding: 4px 8px;
-    font-size: 11px; font-weight: 600;
-    color: var(--text, #e2e8f0);
+    font-size: var(--ha-font-size-s, 12px); font-weight: var(--ha-font-weight-medium, 500);
+    color: var(--text);
     pointer-events: none;
     white-space: nowrap;
     z-index: 20;
     display: none;
     box-shadow: 0 2px 8px rgba(0,0,0,.4);
   }
-  .chart-tip .tip-time { color: var(--text3); font-weight: 400; margin-left: 5px; font-size: 10px; }
+  .chart-tip .tip-time { color: var(--text3); font-weight: 400; margin-left: 5px; font-size: var(--ha-font-size-s, 12px); }
 
   /* Empty + error states */
   .placeholder {
     padding: 28px 16px;
     text-align: center;
     color: var(--text3);
-    font-size: 13px;
+    font-size: var(--ha-font-size-m, 14px);
     line-height: 1.5;
   }
   .placeholder code {
@@ -288,238 +350,98 @@ const STYLE = `
     border-radius: 8px;
     overflow: hidden;
   }
+  /* The firmware row ends in a line of its own */
+  #firmware:not(:empty) + #neighbors > .nbr-wrap { margin-top: 12px; }
   .nbr-title {
-    font-size: 10px; font-weight: 700; letter-spacing: 0.07em; text-transform: uppercase;
+    font-size: var(--ha-font-size-s, 12px); font-weight: var(--ha-font-weight-medium, 500);
     color: var(--text3);
     padding: 5px 10px 4px;
-    background: var(--bg2);
     border-bottom: 1px solid var(--border);
   }
   .nbr-map-container { height: 280px; position: relative; }
-  .nbr-map-container ha-map { display: block; height: 100%; }
+  /* Small markers, so they don't cover the labels on short lines */
+  .nbr-map-container ha-map {
+    display: block; height: 100%;
+    --ha-marker-size: 28px; --ha-marker-font-size: 13px; --ha-marker-border-width: 2px;
+  }
   .nbr-empty {
-    padding: 14px; font-size: 12px; color: var(--text3);
-    text-align: center; line-height: 1.6; background: var(--bg2);
+    padding: 14px; font-size: var(--ha-font-size-s, 12px); color: var(--text3);
+    text-align: center; line-height: 1.6;
   }
 
   /* Tabs */
   .tabs {
     display: flex;
     border-bottom: 1px solid var(--border);
-    background: var(--bg2);
   }
-  .tab-btn {
-    flex: 1;
-    background: none;
-    border: none;
-    border-bottom: 2px solid transparent;
-    color: var(--text2);
-    font-size: 11px;
-    font-weight: 700;
-    padding: 10px 8px 8px;
-    cursor: pointer;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    transition: color 0.15s, border-color 0.15s;
-    font-family: inherit;
-    outline: none;
-  }
-  .tab-btn:hover { color: var(--text); }
-  .tab-btn.active { color: var(--accent); border-bottom-color: var(--accent); }
   .tab-panel { display: none; }
   .tab-panel.active { display: block; }
 
-  /* CLI console */
-  .console-log {
-    font-family: 'Consolas', 'Courier New', monospace;
-    font-size: 11px;
-    line-height: 1.5;
-    padding: 8px 10px;
-    background: var(--bg);
-    min-height: 300px;
-    max-height: 400px;
-    overflow-y: auto;
-    white-space: pre-wrap;
-    word-break: break-all;
+  /* Console: command list beside the log, or above it on a narrow card */
+  #console {
+    container-type: inline-size;
   }
-  .console-log .cl-sent { color: var(--text2); }
-  .console-log .cl-recv { color: var(--online, #4ade80); }
-  .console-log .cl-err  { color: var(--danger, #ef4444); }
-  .console-log .cl-info { color: var(--text3); }
-  .cl-help {
-    display: flex; flex-direction: column; gap: 10px;
-    align-items: center; justify-content: center;
-    height: 100%; min-height: 200px;
-    padding: 24px 20px;
-    text-align: center;
-    word-break: normal;
-    white-space: normal;
+  .console-pane { display: flex; min-height: 480px; height: var(--console-height, 480px); }
+  .console-pane > .cmd-list {
+    flex: 0 0 230px; box-sizing: border-box;
+    border-inline-end: 1px solid var(--border);
+    scrollbar-width: thin;
   }
-  .cl-help-title {
-    font-size: 13px; font-weight: 700; color: var(--text2);
-    letter-spacing: 0.04em;
+  .console-main { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+  .console-head {
+    display: flex; align-items: center; gap: 8px;
+    padding: 4px 6px 4px 14px;
+    border-bottom: 1px solid var(--border);
   }
-  .cl-help-desc { font-size: 11px; color: var(--text3); line-height: 1.6; max-width: 340px; }
-  .cl-help-cmds {
-    display: flex; flex-wrap: wrap; gap: 6px; justify-content: center;
+  .console-head-info { flex: 1; min-width: 0; }
+  .console-title { color: var(--text); font-weight: var(--ha-font-weight-medium, 500); }
+  .console-count { color: var(--text3); font-size: var(--ha-font-size-s, 12px); }
+  @container (max-width: 559px) {
+    .console-pane { flex-direction: column; min-height: 560px; }
+    .console-pane > .cmd-list {
+      flex: 0 0 170px;
+      border-inline-end: none; border-bottom: 1px solid var(--border);
+    }
   }
-  .cl-help-cmds span {
-    background: var(--bg2);
-    border: 1px solid var(--border);
-    border-radius: 4px;
-    padding: 2px 8px;
-    font-size: 11px;
-    color: var(--text2);
-    font-family: 'Consolas', 'Courier New', monospace;
+
+  /* Firmware */
+  .fw-row {
+    display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
+    padding: 8px 16px;
+    border-bottom: 1px solid var(--border);
+    color: var(--text); font-size: var(--ha-font-size-s, 12px);
   }
-  .console-input {
-    display: flex;
-    border-top: 1px solid var(--border);
-    padding: 6px 8px;
-    gap: 6px;
-    background: var(--bg2);
-    align-items: center;
-  }
-  .console-input input {
-    flex: 1;
-    background: var(--bg);
-    border: 1px solid var(--border);
-    border-radius: 4px;
-    color: var(--text);
-    font-family: 'Consolas', 'Courier New', monospace;
-    font-size: 12px;
-    padding: 4px 8px;
-    outline: none;
-  }
-  .console-input input:focus { border-color: var(--accent); }
-  .console-input button {
-    background: var(--accent);
-    color: var(--text-primary-color, #fff);
-    border: none;
-    border-radius: 4px;
-    padding: 4px 12px;
-    font-size: 12px;
-    cursor: pointer;
-    font-weight: 600;
-    white-space: nowrap;
-  }
-  .console-input button:disabled { opacity: 0.5; cursor: default; }
+  .fw-label { color: var(--text2); font-weight: var(--ha-font-weight-medium, 500); }
+  .fw-row a, .fw-new { color: var(--accent); font-weight: var(--ha-font-weight-medium, 500); }
 
   /* Repeater settings */
   .rpt-actions {
     display: flex; flex-wrap: wrap; gap: 6px;
     padding: 8px 10px;
     border-bottom: 1px solid var(--border);
-    background: var(--bg2);
   }
-  .rpt-actions button {
-    background: var(--bg);
-    border: 1px solid var(--border);
-    border-radius: 4px;
-    color: var(--text2);
-    font-size: 11px; font-weight: 600;
-    padding: 3px 10px;
-    cursor: pointer;
-    font-family: 'Consolas', 'Courier New', monospace;
-  }
-  .rpt-actions button:hover { border-color: var(--accent); color: var(--accent); }
-  .rpt-actions button.btn-warn { color: var(--warn, #f97316); border-color: var(--warn, #f97316); }
-  .rpt-actions button.btn-warn:hover { background: rgba(249,115,22,0.12); }
-  .rpt-actions button.btn-danger { color: var(--danger, #ef4444); border-color: var(--danger, #ef4444); }
-  .rpt-actions button.btn-danger:hover { background: rgba(239,68,68,0.12); }
   .rpt-form { padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; }
   .rpt-row {
     display: flex; align-items: center; gap: 8px;
   }
-  .rpt-row .rpt-label {
-    flex: 0 0 130px;
-    font-size: 11px; font-weight: 600; color: var(--text2);
-    white-space: nowrap;
-  }
-  .rpt-row input {
-    flex: 1;
-    background: var(--bg);
-    border: 1px solid var(--border);
-    border-radius: 4px;
-    color: var(--text);
-    font-size: 12px;
-    padding: 3px 7px;
-    outline: none;
-    font-family: inherit;
-    min-width: 0;
-  }
-  .rpt-row input:focus { border-color: var(--accent); }
-  .rpt-row button {
-    flex: 0 0 auto;
-    background: var(--accent);
-    color: var(--text-primary-color, #fff);
-    border: none;
-    border-radius: 4px;
-    padding: 3px 10px;
-    font-size: 11px;
-    cursor: pointer;
-    font-weight: 600;
-    white-space: nowrap;
-  }
-  .rpt-row button:disabled { opacity: 0.5; cursor: default; }
   .rpt-section-head {
-    font-size: 10px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase;
+    font-size: var(--ha-font-size-s, 12px); font-weight: var(--ha-font-weight-medium, 500);
     color: var(--text3);
     padding: 6px 0 2px;
     margin-top: 2px;
     border-top: 1px solid var(--border);
   }
   .rpt-section-head:first-child { border-top: none; padding-top: 0; margin-top: 0; }
-  .rpt-row .btn-get {
-    flex: 0 0 auto;
-    background: transparent;
-    color: var(--text3);
-    border: 1px solid var(--border);
-    border-radius: 4px;
-    padding: 3px 8px;
-    font-size: 10px;
-    cursor: pointer;
-    font-family: 'Consolas', 'Courier New', monospace;
-    font-weight: 600;
-  }
-  .rpt-row .btn-get:hover { color: var(--accent); border-color: var(--accent); }
-  .rpt-apply-all {
-    background: transparent !important;
-    color: var(--accent) !important;
-    border: 1px solid var(--accent) !important;
-    width: 100%;
-    text-align: center;
-  }
 
-  /* Toast */
-  .rpt-toast {
-    position: fixed;
-    bottom: 50px;
-    left: 50%;
-    transform: translateX(-50%);
-    min-width: 200px;
-    max-width: 420px;
-    background: var(--bg, #161a1d);
-    border: 1px solid var(--accent);
-    border-radius: 8px;
-    padding: 8px 16px;
-    font-size: 12px;
-    color: var(--text);
-    z-index: 9999;
-    opacity: 0;
-    pointer-events: none;
-    transition: opacity 0.25s ease;
-    white-space: pre-wrap;
-    word-break: break-word;
-    box-shadow: 0 4px 20px rgba(0,0,0,0.5);
-    font-family: 'Consolas', 'Courier New', monospace;
-    text-align: center;
-  }
-  .rpt-toast.show { opacity: 1; }
 
+  /* ── Layout around Home Assistant's own elements ── */
+  #rep-select { flex: 0 1 240px; }
+  #fw-refresh { margin-inline-start: auto; }
+  .rpt-row > ha-selector { flex: 1; }
+  .rpt-section-head {
+    color: var(--primary-text-color);
+    font-size: var(--ha-font-size-l, 16px);
+  }
 `;
 
 function fmtUptime(days) {
@@ -534,7 +456,150 @@ function fmtUptime(days) {
   return `${d}d ${rh}h`;
 }
 
-function pickFmt(key, val) {
+// Telemetry sensors carry a channel prefix: `ch<N>_<type>_<safe_name>`.
+const TELEMETRY_RE = new RegExp(
+  `^ch\\d+_(${TELEMETRY_KEYS.join("|")})(?:_|$)`,
+);
+
+// Channel number of a telemetry entity ID (0 when it has no channel prefix).
+const telemetryChannel = (eid) =>
+  Number(eid.match(/^sensor\.meshcore_[a-f0-9]{10}_ch(\d+)_/i)?.[1] ?? 0);
+
+// Map an entity-id slug (`<stat_key>_<safe_name>`) to a known metric. The
+// longest key wins, so `airtime_utilization_…` is never taken for `airtime`.
+function matchStatKey(slug) {
+  const telemetry = slug.match(TELEMETRY_RE);
+  if (telemetry) return telemetry[1];
+  let best = null;
+  for (const k of Object.keys(STAT_META)) {
+    if (TELEMETRY_KEYS.includes(k)) continue;
+    if (slug !== k && !slug.startsWith(k + "_")) continue;
+    if (!best || k.length > best.length) best = k;
+  }
+  return best;
+}
+
+// Repeater entities are created as `sensor.meshcore_<pubkey10>_<key>_<safename>`,
+// attached to a per-repeater device. Scan the states for the prefix and group
+// by the 10-hex pubkey segment.
+function discoverRepeaters(states) {
+  const groups = new Map(); // pubkey10 → { sensorEntries:{key:eid}, name }
+  for (const id of Object.keys(states)) {
+    const m = id.match(/^sensor\.meshcore_([a-f0-9]{10})_([a-z0-9_]+)$/i);
+    if (!m) continue;
+    const statKey = matchStatKey(m[2]);
+    if (!statKey) continue;
+    const pubkey10 = m[1].toLowerCase();
+    let entry = groups.get(pubkey10);
+    if (!entry) {
+      entry = {
+        pubkey10,
+        sensorEntries: {},
+        name: "",
+        isRepeater: false,
+        online: null,
+        online_entity: null,
+      };
+      groups.set(pubkey10, entry);
+    }
+    // Prefer the lowest telemetry channel, then the canonical entity_id
+    // (longest match) per stat key.
+    const prev = entry.sensorEntries[statKey];
+    const chDiff = prev ? telemetryChannel(id) - telemetryChannel(prev) : 0;
+    if (!prev || chDiff < 0 || (chDiff === 0 && id.length > prev.length))
+      entry.sensorEntries[statKey] = id;
+    // Pull the repeater name from the friendly_name's device prefix
+    // ("MeshCore Repeater: NAME (xxxxxx) <Stat>").
+    const nameMatch = (states[id]?.attributes?.friendly_name || "").match(
+      /MeshCore Repeater:\s*(.+?)\s*\([a-f0-9]{1,12}\)/i,
+    );
+    if (nameMatch) entry.name = nameMatch[1].trim();
+    if (nameMatch || !SHARED_KEYS.has(statKey)) entry.isRepeater = true;
+  }
+
+  // Pull online status from the binary sensor (device-online) per repeater.
+  for (const id of Object.keys(states)) {
+    const m = id.match(/^binary_sensor\.meshcore_([a-f0-9]{10})_online_/i);
+    const entry = m && groups.get(m[1].toLowerCase());
+    if (!entry) continue;
+    entry.online_entity = id;
+    entry.online = states[id].state === "on";
+  }
+
+  // Online first, then by name.
+  return Array.from(groups.values())
+    .filter((g) => g.isRepeater)
+    .map((g) => ({ ...g, name: g.name || `Repeater ${g.pubkey10.slice(0, 6)}` }))
+    .sort((a, b) => {
+      if (a.online !== b.online) return a.online ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+}
+
+// Quote one argument for the integration's shell-style command parser.
+const quoteArg = (v) =>
+  `"${String(v ?? "").replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+
+// Commands whose argument is a secret: kept out of the log and the history.
+const SECRET_CMD =
+  /^\s*(password|set\s+(?:guest\.password|ro\.password|prv\.key|bridge\.secret))\s+\S/i;
+
+// Commands a repeater accepts over the mesh (the serial-only ones are left out).
+const REPEATER_COMMANDS = [
+  { sig: "ver", desc: "Show firmware version" },
+  { sig: "board", desc: "Show hardware" },
+  { sig: "clock", desc: "Show date and time" },
+  { sig: "clock sync", desc: "Set the clock to the current time" },
+  { sig: "advert", desc: "Announce to the whole mesh" },
+  { sig: "advert.zerohop", desc: "Announce to nodes in direct range" },
+  { sig: "neighbors", desc: "List repeaters heard directly" },
+  { sig: "discover.neighbors", desc: "Ask nearby repeaters to respond" },
+  { sig: "neighbor.remove <pubkey_prefix>", desc: "Remove a neighbor" },
+  { sig: "get name", desc: "Show node name" },
+  { sig: "set name <name>", desc: "Set node name" },
+  { sig: "get public.key", desc: "Show public key" },
+  { sig: "get owner.info", desc: "Show owner info" },
+  { sig: "set owner.info <text>", desc: "Set owner info" },
+  { sig: "get radio", desc: "Show frequency, bandwidth, SF and CR" },
+  { sig: "set radio <freq>,<bw>,<sf>,<cr>", desc: "Set radio, applied after a reboot" },
+  { sig: "tempradio <freq>,<bw>,<sf>,<cr>,<minutes>", desc: "Change radio for a while" },
+  { sig: "get tx", desc: "Show TX power" },
+  { sig: "set tx <dbm>", desc: "Set TX power" },
+  { sig: "get dutycycle", desc: "Show duty cycle limit" },
+  { sig: "set dutycycle <1-100>", desc: "Set duty cycle limit in percent" },
+  { sig: "get repeat", desc: "Show whether it repeats" },
+  { sig: "set repeat <on|off>", desc: "Turn repeating on or off" },
+  { sig: "get flood.max", desc: "Show flood hop limit" },
+  { sig: "set flood.max <0-64>", desc: "Set flood hop limit" },
+  { sig: "get loop.detect", desc: "Show loop detection" },
+  { sig: "set loop.detect <off|minimal|moderate|strict>", desc: "Set loop detection" },
+  { sig: "get advert.interval", desc: "Show zero-hop advert interval" },
+  { sig: "set advert.interval <minutes>", desc: "Set zero-hop advert interval" },
+  { sig: "get flood.advert.interval", desc: "Show flood advert interval" },
+  { sig: "set flood.advert.interval <hours>", desc: "Set flood advert interval" },
+  { sig: "region", desc: "Show regions" },
+  { sig: "region allowf <name>", desc: "Allow flooding for a region" },
+  { sig: "region denyf <name>", desc: "Block flooding for a region" },
+  { sig: "region save", desc: "Save region changes" },
+  { sig: "setperm <pubkey> <permissions>", desc: "Set a companion's permissions" },
+  { sig: "password <new_password>", desc: "Change admin password" },
+  { sig: "powersaving", desc: "Show power saving, add on or off to set" },
+  { sig: "gps", desc: "Show GPS state" },
+  { sig: "clear stats", desc: "Reset statistics counters" },
+  { sig: "clkreboot", desc: "Reset clock to May 2024 and reboot" },
+  { sig: "reboot", desc: "Restart the repeater" },
+];
+
+// These restart or stop the repeater before it could reply.
+const NO_REPLY_CMD = /^\s*(reboot|clkreboot|poweroff|shutdown)\b/i;
+
+const REPLY_TIMEOUT = 30000;
+
+const ON_OFF = ["on", "off"];
+
+// `unit` is the entity's own unit_of_measurement; used for telemetry, which HA
+// may report in other units (°F, inHg, A).
+function pickFmt(key, val, unit) {
   if (val == null || val === "" || val === "unavailable" || val === "unknown") {
     return { value: "—", unit: "", cls: "unavail" };
   }
@@ -565,7 +630,24 @@ function pickFmt(key, val) {
   if (key === "noise_floor") {
     return { value: parseFloat(v).toFixed(0), unit: meta.unit, cls };
   }
-  if (key === "airtime") {
+  if (key === "full_evts") {
+    const bits = parseInt(v, 10);
+    if (!bits) return { value: isNaN(bits) ? String(v) : "None", unit: "", cls };
+    const names = ERROR_FLAGS.filter(([b]) => bits & b).map(([, n]) => n);
+    return { value: names.join(", ") || String(v), unit: "", cls: "warn" };
+  }
+  if (TELEMETRY_KEYS.includes(key)) {
+    const digits = key === "voltage" ? 2 : 1;
+    return {
+      value: parseFloat(v).toFixed(digits),
+      unit: unit || meta.unit,
+      cls,
+    };
+  }
+  if (key.endsWith("_rate") || key.endsWith("airtime_utilization")) {
+    return { value: parseFloat(v).toFixed(1), unit: meta.unit, cls };
+  }
+  if (key === "airtime" || key === "rx_airtime") {
     return { value: parseFloat(v).toFixed(1), unit: meta.unit, cls };
   }
   // Counters / queue / generic
@@ -586,24 +668,37 @@ class MeshcoreRepeaterCard extends HTMLElement {
     this._historyLoadedFor = null; // pubkey10 we loaded for
     this._historyInProgress = false;
     this._refreshTimer = null;
-    try {
-      const saved = sessionStorage.getItem("meshcore_rpt_console_log");
-      this._consoleLog = saved ? JSON.parse(saved) : [];
-    } catch {
-      this._consoleLog = [];
-    }
+    this._consoleLog = []; // see renderConsoleEntries()
+    this._consoleFor = null; // pubkey10 the log belongs to
     this._activeTab = "info";
     this._consoleUnsub = null;
     this._historyIdx = -1;
     try {
       const saved = localStorage.getItem("meshcore_rpt_cmd_history");
-      this._consoleHistory = saved ? JSON.parse(saved) : [];
+      this._consoleHistory = (saved ? JSON.parse(saved) : []).filter(
+        (c) => !SECRET_CMD.test(c),
+      );
     } catch {
       this._consoleHistory = [];
     }
-    this._pendingGet = null;
-    this._pendingToast = false;
-    this._toastTimer = null;
+    // Commands awaiting their reply: [{ entry, keys, toast, timer }].
+    this._awaiting = [];
+    // Repeater session we are logged in to, so that not every command spends
+    // mesh traffic on a login. Forgotten when a command gets no reply.
+    this._loginKey = null;
+    this._firmwareBusy = null;
+    this._onResize = () => this._fitConsole();
+  }
+
+  connectedCallback() {
+    // Put back what disconnectedCallback() took down; HA reuses its views.
+    if (!this._hass) return;
+    this._subscribeConsole();
+    this._watchConsoleSize();
+    this._refreshTimer ??= setInterval(
+      () => this._loadHistory(true),
+      5 * 60 * 1000,
+    );
   }
 
   setConfig(config) {
@@ -632,9 +727,10 @@ class MeshcoreRepeaterCard extends HTMLElement {
     this._hass = hass;
     this._discover();
     if (first) {
+      loadNative().then((redraw) => redraw && this._render());
       this._render();
       // Refresh history every 5 minutes; live values come from hass.states.
-      this._refreshTimer = setInterval(
+      this._refreshTimer ??= setInterval(
         () => this._loadHistory(true),
         5 * 60 * 1000,
       );
@@ -643,6 +739,7 @@ class MeshcoreRepeaterCard extends HTMLElement {
       this._subscribeConsole();
     } else {
       this._renderStats();
+      this._renderFirmware();
       this._renderHeader();
       this._renderNeighborMap();
     }
@@ -657,83 +754,16 @@ class MeshcoreRepeaterCard extends HTMLElement {
       this._consoleUnsub();
       this._consoleUnsub = null;
     }
-    if (this._toastTimer) {
-      clearTimeout(this._toastTimer);
-      this._toastTimer = null;
-    }
+    this._sizeObserver?.disconnect();
+    window.removeEventListener("resize", this._onResize);
+    for (const w of this._awaiting.splice(0)) clearTimeout(w.timer);
+    this._loginKey = null;
   }
 
   // ── Discovery ─────────────────────────────────────────────────────
-  // Repeater entities are created as `sensor.meshcore_<pubkey10>_<key>_<safename>`,
-  // attached to a per-repeater device with model "Mesh Repeater". We scan
-  // hass.states for the prefix and group by the 10-hex pubkey segment.
   _discover() {
     if (!this._hass?.states) return;
-    const states = this._hass.states;
-    const groups = new Map(); // pubkey10 → { sensorEntries:{key:eid}, name }
-
-    const re =
-      /^sensor\.meshcore_([a-f0-9]{10})_([a-z0-9_]+?)(?:_([a-z0-9_]+))?$/i;
-    for (const id of Object.keys(states)) {
-      const m = id.match(re);
-      if (!m) continue;
-      const pubkey10 = m[1].toLowerCase();
-      // Only count entities that look like repeater stats — must be one of
-      // the known stat keys to avoid catching e.g. main-device sensors that
-      // happen to share the prefix pattern.
-      const statKey = this._matchStatKey(m[2] + (m[3] ? `_${m[3]}` : ""));
-      if (!statKey) continue;
-      let entry = groups.get(pubkey10);
-      if (!entry) {
-        entry = {
-          pubkey10,
-          sensorEntries: {},
-          name: "",
-          online: null,
-          online_entity: null,
-        };
-        groups.set(pubkey10, entry);
-      }
-      // Prefer the canonical entity_id (longest match) per stat key.
-      if (
-        !entry.sensorEntries[statKey] ||
-        id.length > entry.sensorEntries[statKey].length
-      ) {
-        entry.sensorEntries[statKey] = id;
-      }
-      // Pull the repeater name from the friendly_name's device prefix
-      // ("MeshCore Repeater: NAME (xxxxxx) <Stat>") or from the device
-      // registry attribute, falling back to a humanised stat suffix.
-      const fn = states[id]?.attributes?.friendly_name || "";
-      const nameMatch = fn.match(
-        /MeshCore Repeater:\s*(.+?)\s*\([a-f0-9]{1,12}\)/i,
-      );
-      if (nameMatch) entry.name = nameMatch[1].trim();
-    }
-
-    // Pull online status from the binary sensor (device-online) per repeater.
-    const onRe = /^binary_sensor\.meshcore_([a-f0-9]{10})_online_/i;
-    for (const id of Object.keys(states)) {
-      const m = id.match(onRe);
-      if (!m) continue;
-      const entry = groups.get(m[1].toLowerCase());
-      if (!entry) continue;
-      entry.online_entity = id;
-      entry.online = states[id].state === "on";
-    }
-
-    // Build sorted list (online first, then by name).
-    const list = Array.from(groups.values())
-      .filter((g) => Object.keys(g.sensorEntries).length > 0)
-      .map((g) => ({
-        ...g,
-        name: g.name || `Repeater ${g.pubkey10.slice(0, 6)}`,
-      }))
-      .sort((a, b) => {
-        if (a.online !== b.online) return a.online ? -1 : 1;
-        return a.name.localeCompare(b.name);
-      });
-
+    const list = discoverRepeaters(this._hass.states);
     this._repeaters = list;
 
     // Pick a default selection if needed.
@@ -753,20 +783,6 @@ class MeshcoreRepeaterCard extends HTMLElement {
     } else if (list.length) {
       this._selectedPubkey = list[0].pubkey10;
     }
-  }
-
-  // Map an entity-id stat slug to a known REPEATER_SENSORS key. The slug is
-  // `<stat_key>_<safe_name>`, so we strip the suffix by trying every known
-  // stat key as a prefix.
-  _matchStatKey(slug) {
-    const keys = Object.keys(STAT_META);
-    let best = null;
-    for (const k of keys) {
-      if (slug === k || slug.startsWith(k + "_")) {
-        if (!best || k.length > best.length) best = k;
-      }
-    }
-    return best;
   }
 
   _selected() {
@@ -844,16 +860,20 @@ class MeshcoreRepeaterCard extends HTMLElement {
   _render() {
     const root = this.shadowRoot;
     const t = this._activeTab;
-    root.innerHTML = `<style>${STYLE}</style>
-      <div class="card">
+    root.innerHTML = `<style>${NATIVE_STYLE}${CONSOLE_STYLE}${STYLE}</style>
+      <ha-card class="card">
         <div class="header" id="hdr"></div>
-        <div class="tabs" id="tabs">
-          <button class="tab-btn${t === "info" ? " active" : ""}" data-tab="info">Information</button>
-          <button class="tab-btn${t === "settings" ? " active" : ""}" data-tab="settings">Settings</button>
-          <button class="tab-btn${t === "console" ? " active" : ""}" data-tab="console">Console</button>
-        </div>
+        ${tabs(
+          [
+            { id: "info", label: "Information" },
+            { id: "settings", label: "Settings" },
+            { id: "console", label: "Console" },
+          ],
+          t,
+        )}
         <div class="tab-panel${t === "info" ? " active" : ""}" id="panel-info">
           <div class="stats" id="stats"></div>
+          <div id="firmware"></div>
           <div id="neighbors"></div>
           <div class="charts" id="charts"></div>
         </div>
@@ -863,29 +883,63 @@ class MeshcoreRepeaterCard extends HTMLElement {
         <div class="tab-panel${t === "console" ? " active" : ""}" id="panel-console">
           <div id="console"></div>
         </div>
-        <div class="rpt-toast" id="rpt-toast"></div>
-      </div>`;
+      </ha-card>`;
 
-    root.getElementById("tabs").addEventListener("click", (e) => {
-      const btn = e.target.closest(".tab-btn");
-      if (!btn) return;
-      this._activeTab = btn.dataset.tab;
-      root.querySelectorAll(".tab-btn").forEach((b) =>
-        b.classList.toggle("active", b.dataset.tab === this._activeTab),
-      );
+    onTab(root, (tab) => {
+      if (tab === this._activeTab) return;
+      this._activeTab = tab;
       root.querySelectorAll(".tab-panel").forEach((p) =>
         p.classList.toggle("active", p.id === `panel-${this._activeTab}`),
       );
       if (this._activeTab === "console")
-        setTimeout(() => root.getElementById("console-input")?.focus(), 50);
+        setTimeout(() => root.querySelector(".console-input")?.focus(), 50);
     });
 
     this._renderHeader();
     this._renderStats();
+    this._renderFirmware();
     this._renderNeighborMap();
     this._renderSettings();
     this._renderConsole();
     this._renderCharts();
+    this._watchConsoleSize();
+  }
+
+  // Lets the console reach down to the bottom of the window. Fires when its
+  // tab is opened, too.
+  _watchConsoleSize() {
+    this._sizeObserver?.disconnect();
+    this._sizeObserver = new ResizeObserver(() => this._fitConsole());
+    const panel = this.shadowRoot.getElementById("panel-console");
+    if (panel) this._sizeObserver.observe(panel);
+    // The containers change when something around the card loads late.
+    for (let n = this; n; n = n.assignedSlot || n.parentNode || n.host)
+      if (n instanceof Element) this._sizeObserver.observe(n);
+    window.removeEventListener("resize", this._onResize);
+    window.addEventListener("resize", this._onResize);
+  }
+
+  _fitConsole() {
+    const pane = this.shadowRoot.querySelector(".console-pane");
+    if (!pane?.offsetHeight) return;
+    // Position with everything scrolled to the top.
+    let top = pane.getBoundingClientRect().top;
+    const scrollers = [document.scrollingElement];
+    for (let n = this; n; n = n.assignedSlot || n.parentNode || n.host) {
+      top += n.scrollTop || 0;
+      if (n instanceof Element && getComputedStyle(n).overflowY !== "visible")
+        scrollers.push(n);
+    }
+    const room = Math.floor(window.innerHeight - top);
+    const set = (h) => this.style.setProperty("--console-height", `${h}px`);
+    set(room);
+    // The dashboard leaves space below its cards. Make room for that, so the
+    // page doesn't scroll and hide the card's top behind the HA header. More
+    // than that is other cards, which stay below.
+    const extra = Math.max(
+      ...scrollers.map((n) => n.scrollHeight - n.clientHeight),
+    );
+    set(room - (extra > 0 && extra <= 200 ? extra : 16));
   }
 
   _renderHeader() {
@@ -909,32 +963,37 @@ class MeshcoreRepeaterCard extends HTMLElement {
     const title = this._config.title || r.name;
     const selector =
       this._repeaters.length > 1
-        ? `<select class="selector" id="rep-select" title="Switch repeater">
-           ${this._repeaters
-             .map(
-               (rr) =>
-                 `<option value="${rr.pubkey10}" ${rr.pubkey10 === r.pubkey10 ? "selected" : ""}>${esc(rr.name)} (${rr.pubkey10.slice(0, 6)})</option>`,
-             )
-             .join("")}
-         </select>`
+        ? field('id="rep-select"', {
+            type: "select",
+            label: "Repeater",
+            options: this._repeaters.map((rr) => [
+              rr.pubkey10,
+              `${rr.name} (${rr.pubkey10.slice(0, 6)})`,
+            ]),
+            value: r.pubkey10,
+          })
         : "";
-    el.innerHTML = `
+    const html = `
       <div class="icon">${esc(initial)}${onlineDot}</div>
       <div class="meta">
         <div class="name">${esc(title)}</div>
         <div class="sub">${r.pubkey10} · ${r.online ? "online" : "offline"}</div>
       </div>
       ${selector}`;
+    // Runs on every state update; a rebuild would close an open dropdown.
+    if (el._html === html) return;
+    el._html = html;
+    el.innerHTML = html;
+    hydrate(el, this._hass);
 
     const sel = el.querySelector("#rep-select");
     if (sel)
       sel.addEventListener("change", () => {
         this._selectedPubkey = sel.value;
         this._historyLoadedFor = null;
-        this._consoleLog = [];
-        try { sessionStorage.removeItem("meshcore_rpt_console_log"); } catch {}
         this._renderHeader();
         this._renderStats();
+        this._renderFirmware();
         this._renderNeighborMap();
         this._renderSettings();
         this._renderConsole();
@@ -964,7 +1023,11 @@ class MeshcoreRepeaterCard extends HTMLElement {
           </div>`;
         }
         const st = this._hass?.states?.[eid];
-        const fmt = pickFmt(key, st?.state);
+        const fmt = pickFmt(
+          key,
+          st?.state,
+          st?.attributes?.unit_of_measurement,
+        );
         return `
         <div class="stat ${fmt.cls}" title="${esc(eid)}">
           <div class="label">${meta.icon ? `<span>${meta.icon}</span>` : ""}${esc(meta.label)}</div>
@@ -975,13 +1038,66 @@ class MeshcoreRepeaterCard extends HTMLElement {
     el.innerHTML = html;
   }
 
+  // Firmware version from the integration's update entity (meshcore-ha 3.0.5+).
+  _renderFirmware() {
+    const el = this.shadowRoot.getElementById("firmware");
+    if (!el) return;
+    const pk = this._selected()?.pubkey10;
+    const states = this._hass?.states || {};
+    const upd = pk && states[`update.meshcore_${pk}_firmware`];
+    if (!upd) {
+      el.innerHTML = "";
+      return;
+    }
+    const a = upd.attributes || {};
+    const installed = a.installed_version || "unknown";
+    const available = upd.state === "on" && a.latest_version;
+    const url = /^https?:\/\//i.test(a.release_url || "") ? a.release_url : "";
+    const btnId = `button.meshcore_${pk}_refresh_firmware`;
+    const busy = this._firmwareBusy === pk;
+    const latest = !available
+      ? ""
+      : url
+        ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(a.latest_version)} available</a>`
+        : `<span class="fw-new">${esc(a.latest_version)} available</span>`;
+    const html = `<div class="fw-row">
+        <span class="fw-label">Firmware</span>
+        <span>${esc(installed)}</span>
+        ${latest}
+        ${states[btnId] ? `${button(busy ? "Checking…" : "Refresh", 'id="fw-refresh" title="Ask the repeater for its firmware version"', { kind: "plain", disabled: busy })}` : ""}
+      </div>`;
+    // State updates are frequent; leave the DOM alone when nothing changed.
+    if (el._html === html && el.firstChild) return;
+    el._html = html;
+    el.innerHTML = html;
+    el.querySelector("#fw-refresh")?.addEventListener("click", () =>
+      this._refreshFirmware(pk, btnId),
+    );
+  }
+
+  async _refreshFirmware(pk, btnId) {
+    if (this._firmwareBusy) return;
+    this._firmwareBusy = pk;
+    this._renderFirmware();
+    try {
+      await this._hass.callService("button", "press", { entity_id: btnId });
+      this._showToast("Firmware version updated");
+    } catch (err) {
+      this._showToast(`Firmware check failed: ${err?.message || err}`);
+    } finally {
+      this._firmwareBusy = null;
+      this._renderFirmware();
+    }
+  }
+
   _getNeighbors() {
     if (!this._hass?.states || !this._selectedPubkey) return [];
     const repPrefix = this._selectedPubkey.toLowerCase(); // 10 chars
     const neighbors = [];
     for (const [id, st] of Object.entries(this._hass.states)) {
+      // `_neighbor_<pubkey6>` only: skips `_neighbor_count` and `…_seen`.
       if (!id.startsWith(`sensor.meshcore_${repPrefix}_neighbor_`)) continue;
-      if (id.endsWith("_seen")) continue;
+      if (!/_neighbor_[a-f0-9]{6}$/i.test(id)) continue;
       const snr = parseFloat(st.state);
       if (isNaN(snr)) continue;
       const neighborPk = st.attributes?.pubkey_prefix || "";
@@ -1006,7 +1122,7 @@ class MeshcoreRepeaterCard extends HTMLElement {
         pubkey: neighborPk,
         name: st.attributes?.resolved_name || neighborPk.slice(0, 6) || "?",
         snr,
-        lastSeen: st.attributes?.last_seen || "",
+        lastSeen: st.attributes?.last_updated || "",
         seen48h: isNaN(seen48h) ? null : seen48h,
         lat: lat && lat !== 0 ? lat : null,
         lon: lon && lon !== 0 ? lon : null,
@@ -1059,6 +1175,7 @@ class MeshcoreRepeaterCard extends HTMLElement {
     // Build entity list and paths for ha-map.
     const entities = [];
     const paths = [];
+    const labels = [];
     if (selfEntityId)
       entities.push({ entity_id: selfEntityId, color: "#38bdf8" });
 
@@ -1077,6 +1194,16 @@ class MeshcoreRepeaterCard extends HTMLElement {
           color,
           radius: 2,
           line: true,
+        });
+        labels.push({
+          id: `snr-${n.pubkey || n.name}`,
+          location: [
+            (Number(selfLat) + Number(n.lat)) / 2,
+            (Number(selfLon) + Number(n.lon)) / 2,
+          ],
+          text: `${Number(n.snr.toFixed(1))} dB`,
+          title: `${n.name}: ${n.snr} dB`,
+          color,
         });
       }
     }
@@ -1134,6 +1261,51 @@ class MeshcoreRepeaterCard extends HTMLElement {
 
     el.innerHTML = "";
     el.appendChild(wrap);
+    this._labelMap(haMap, labels);
+  }
+
+  // Puts a label on the map for each { id, location, text, title, color }.
+  async _labelMap(haMap, labels) {
+    const size = [58, 20];
+    // Styled inline: it ends up in the shadow root of <ha-map>.
+    const element = ({ text, color }) => {
+      const div = document.createElement("div");
+      div.textContent = text;
+      div.style.cssText = `
+        box-sizing: border-box; width: ${size[0]}px; height: ${size[1]}px;
+        display: flex; align-items: center; justify-content: center;
+        border: 1.5px solid ${color}; border-radius: 10px;
+        background: var(--card-background-color);
+        color: var(--primary-text-color);
+        font: 500 11px var(--ha-font-family-body, sans-serif);
+        white-space: nowrap; cursor: default;`;
+      return div;
+    };
+    // HA's current map takes elements itself…
+    if ("editableLocations" in haMap) {
+      haMap.editableLocations = labels.map((l) => ({
+        id: l.id,
+        location: l.location,
+        title: l.title,
+        element: element(l),
+        elementSize: size,
+        fit: false,
+      }));
+      return;
+    }
+    // …older ones take Leaflet layers, once Leaflet is loaded.
+    for (let i = 0; i < 50 && !haMap.Leaflet; i++)
+      await new Promise((res) => setTimeout(res, 200));
+    const L = haMap.Leaflet;
+    if (!L || !("layers" in haMap)) return;
+    haMap.layers = labels.map((l) =>
+      L.marker(l.location, {
+        icon: L.divIcon({ html: element(l), iconSize: size, className: "" }),
+        title: l.title,
+        keyboard: false,
+        zIndexOffset: 1000,
+      }),
+    );
   }
 
   _renderCharts() {
@@ -1149,8 +1321,12 @@ class MeshcoreRepeaterCard extends HTMLElement {
       .map((key, idx) => {
         const eid = r.sensorEntries[key];
         const meta = STAT_META[key] || { label: key, unit: "" };
-        const live = eid ? this._hass?.states?.[eid]?.state : null;
-        const fmt = pickFmt(key, live);
+        const st = eid ? this._hass?.states?.[eid] : null;
+        const fmt = pickFmt(
+          key,
+          st?.state,
+          st?.attributes?.unit_of_measurement,
+        );
         const points = (eid && this._history[eid]) || [];
         const svg = points.length >= 2 ? this._sparkline(points, key) : "";
         const empty = points.length < 2;
@@ -1249,7 +1425,11 @@ class MeshcoreRepeaterCard extends HTMLElement {
         dot.style.display = "";
 
         // Tooltip content.
-        const fmt = pickFmt(key, nearest.v);
+        const fmt = pickFmt(
+          key,
+          nearest.v,
+          this._hass?.states?.[eid]?.attributes?.unit_of_measurement,
+        );
         const d = new Date(nearest.ts);
         const timeStr = d.toLocaleTimeString([], {
           hour: "2-digit",
@@ -1295,7 +1475,6 @@ class MeshcoreRepeaterCard extends HTMLElement {
     const pts = points.filter((p) => p.ts >= start);
     if (pts.length < 2) return "";
 
-    const xs = pts.map((p) => p.ts);
     const ys = pts.map((p) => p.v);
     const xMin = start,
       xMax = now;
@@ -1348,12 +1527,15 @@ class MeshcoreRepeaterCard extends HTMLElement {
     if (!el) return;
 
     const QUICK = [
-      { label: "ver", cmd: "ver" },
-      { label: "clock", cmd: "clock" },
-      { label: "advert", cmd: "advert" },
-      { label: "clear stats", cmd: "clear stats" },
-      { label: "clkreboot", cmd: "clkreboot", cls: "btn-warn" },
-      { label: "reboot", cmd: "reboot", cls: "btn-danger" },
+      { label: "ver", cmd: "ver", tip: "Show the repeater's firmware version" },
+      { label: "clock", cmd: "clock", tip: "Show the repeater's current date and time" },
+      { label: "clock sync", cmd: "clock sync", tip: "Set the repeater's clock to the time on this computer or phone. It can only move forwards." },
+      { label: "advert", cmd: "advert", tip: "Announce the repeater to the whole mesh" },
+      { label: "advert 0-hop", cmd: "advert.zerohop", tip: "Announce the repeater only to nodes in direct range" },
+      { label: "find neighbors", cmd: "discover.neighbors", tip: "Ask nearby repeaters to respond, to update the neighbor list" },
+      { label: "clear stats", cmd: "clear stats", tip: "Reset the repeater's statistics counters" },
+      { label: "clkreboot", cmd: "clkreboot", tip: "Reset the clock to its firmware default (May 2024) and reboot. Use it when the clock is ahead, then run clock sync.", kind: "warning" },
+      { label: "reboot", cmd: "reboot", tip: "Restart the repeater. It is offline for a moment.", kind: "danger" },
     ];
 
     // Each setting: { key, label, cmd (set), get, type, placeholder, attrs[] }
@@ -1408,6 +1590,45 @@ class MeshcoreRepeaterCard extends HTMLElement {
             placeholder: "20",
             attrs: ["tx_power", "txpower", "tx_pwr", "tx"],
           },
+          {
+            key: "dutycycle",
+            label: "Duty Cycle (%)",
+            cmd: "set dutycycle",
+            get: "get dutycycle",
+            type: "number",
+            placeholder: "1-100, fw 1.15+",
+            attrs: [],
+          },
+          {
+            key: "radio.rxgain",
+            label: "RX Boost Gain",
+            cmd: "set radio.rxgain",
+            get: "get radio.rxgain",
+            type: "number",
+            placeholder: "",
+            options: ON_OFF,
+            attrs: [],
+          },
+          {
+            key: "radio.fem.rxgain",
+            label: "Amplifier RX Gain",
+            cmd: "set radio.fem.rxgain",
+            get: "get radio.fem.rxgain",
+            type: "number",
+            placeholder: "",
+            options: ON_OFF,
+            attrs: [],
+          },
+          {
+            key: "cad",
+            label: "Listen First (CAD)",
+            cmd: "set cad",
+            get: "get cad",
+            type: "number",
+            placeholder: "",
+            options: ON_OFF,
+            attrs: [],
+          },
         ],
       },
       {
@@ -1460,12 +1681,50 @@ class MeshcoreRepeaterCard extends HTMLElement {
             cmd: "set flood.max",
             get: "get flood.max",
             type: "number",
-            placeholder: "3",
+            placeholder: "0-64",
             attrs: ["flood_max"],
           },
           {
+            key: "flood.max.unscoped",
+            label: "Flood Max, No Region",
+            cmd: "set flood.max.unscoped",
+            get: "get flood.max.unscoped",
+            type: "number",
+            placeholder: "0-64",
+            attrs: [],
+          },
+          {
+            key: "flood.max.advert",
+            label: "Flood Max, Adverts",
+            cmd: "set flood.max.advert",
+            get: "get flood.max.advert",
+            type: "number",
+            placeholder: "0-64",
+            attrs: [],
+          },
+          {
+            key: "path.hash.mode",
+            label: "Path Hash Mode",
+            cmd: "set path.hash.mode",
+            get: "get path.hash.mode",
+            type: "number",
+            placeholder: "",
+            options: ["0", "1", "2"],
+            attrs: [],
+          },
+          {
+            key: "loop.detect",
+            label: "Loop Detection",
+            cmd: "set loop.detect",
+            get: "get loop.detect",
+            type: "number",
+            placeholder: "",
+            options: ["off", "minimal", "moderate", "strict"],
+            attrs: [],
+          },
+          {
             key: "af",
-            label: "Air-time Factor",
+            label: "Air-time Factor (old)",
             cmd: "set af",
             get: "get af",
             type: "number",
@@ -1478,7 +1737,7 @@ class MeshcoreRepeaterCard extends HTMLElement {
             cmd: "set advert.interval",
             get: "get advert.interval",
             type: "number",
-            placeholder: "0",
+            placeholder: "60-240, 0 = off",
             attrs: ["advert_interval"],
           },
           {
@@ -1487,16 +1746,17 @@ class MeshcoreRepeaterCard extends HTMLElement {
             cmd: "set flood.advert.interval",
             get: "get flood.advert.interval",
             type: "number",
-            placeholder: "0",
+            placeholder: "3-168, 0 = off",
             attrs: ["flood_advert_interval"],
           },
           {
             key: "repeat",
-            label: "Repeater Role",
+            label: "Repeat Packets",
             cmd: "set repeat",
             get: "get repeat",
             type: "text",
-            placeholder: "on|off",
+            placeholder: "",
+            options: ON_OFF,
             attrs: ["repeat"],
           },
           {
@@ -1514,7 +1774,7 @@ class MeshcoreRepeaterCard extends HTMLElement {
             cmd: "set agc.reset.interval",
             get: "get agc.reset.interval",
             type: "number",
-            placeholder: "0",
+            placeholder: "0-1020, 0 = off",
             attrs: ["agc_reset_interval"],
           },
           {
@@ -1523,7 +1783,8 @@ class MeshcoreRepeaterCard extends HTMLElement {
             cmd: "set multi.acks",
             get: "get multi.acks",
             type: "number",
-            placeholder: "0|1",
+            placeholder: "",
+            options: ["0", "1"],
             attrs: ["multi_acks"],
           },
           {
@@ -1532,7 +1793,7 @@ class MeshcoreRepeaterCard extends HTMLElement {
             cmd: "set txdelay",
             get: "get txdelay",
             type: "number",
-            placeholder: "0",
+            placeholder: "0-2",
             attrs: ["txdelay"],
           },
           {
@@ -1541,7 +1802,7 @@ class MeshcoreRepeaterCard extends HTMLElement {
             cmd: "set rxdelay",
             get: "get rxdelay",
             type: "number",
-            placeholder: "0",
+            placeholder: "0-20",
             attrs: ["rxdelay"],
           },
           {
@@ -1550,7 +1811,7 @@ class MeshcoreRepeaterCard extends HTMLElement {
             cmd: "set direct.txdelay",
             get: "get direct.txdelay",
             type: "number",
-            placeholder: "0",
+            placeholder: "0-2",
             attrs: ["direct_txdelay"],
           },
         ],
@@ -1567,12 +1828,21 @@ class MeshcoreRepeaterCard extends HTMLElement {
             attrs: [],
           },
           {
+            key: "ro.password",
+            label: "Read-only Password",
+            cmd: "set ro.password",
+            type: "password",
+            placeholder: "(set new)",
+            attrs: [],
+          },
+          {
             key: "allow.read.only",
             label: "Allow Read-only",
             cmd: "set allow.read.only",
             get: "get allow.read.only",
             type: "text",
-            placeholder: "on|off",
+            placeholder: "",
+            options: ON_OFF,
             attrs: [],
           },
         ],
@@ -1596,7 +1866,7 @@ class MeshcoreRepeaterCard extends HTMLElement {
 
     const quickHtml = QUICK.map(
       (q) =>
-        `<button class="${q.cls || ""}" data-cmd="${esc(q.cmd)}">${esc(q.label)}</button>`,
+        button(q.label, `data-cmd="${esc(q.cmd)}" title="${esc(q.tip)}"`, { kind: q.kind }),
     ).join("");
 
     const sectionsHtml = SECTIONS.map((sec) => {
@@ -1609,16 +1879,25 @@ class MeshcoreRepeaterCard extends HTMLElement {
           );
           const getKeys = s.get ? (getMap[s.get] || [s.key]).join(",") : "";
           const getBtn = s.get
-            ? `<button class="btn-get" data-getcmd="${esc(s.get)}" data-getkeys="${esc(getKeys)}" title="Read current value from device">get</button>`
+            ? button("Get", `data-getcmd="${esc(s.get)}" data-getkeys="${esc(getKeys)}" title="Read current value from device"`, { kind: "plain" })
             : "";
           const applyBtn = s.cmd
-            ? `<button data-apply-idx="${idx}">Apply</button>`
+            ? button("Apply", `data-apply-idx="${idx}"`)
             : "";
+          // No value is preselected: Apply must not send one nobody has read.
+          const input = field(
+            `data-setting-key="${esc(s.key)}"${s.options ? "" : ` data-setting-idx="${idx}"`}`,
+            {
+              type: s.options ? "select" : s.type,
+              label: s.label,
+              options: s.options,
+              placeholder: s.placeholder,
+              value: s.options ? String(current) : current,
+            },
+          );
           return `<div class="rpt-row">
-          <span class="rpt-label">${esc(s.label)}</span>
+          ${input}
           ${getBtn}
-          <input type="${s.type}" data-setting-key="${esc(s.key)}" data-setting-idx="${idx}"
-            value="${esc(String(current))}" placeholder="${esc(s.placeholder)}" autocomplete="off"/>
           ${applyBtn}
         </div>`;
         })
@@ -1626,8 +1905,7 @@ class MeshcoreRepeaterCard extends HTMLElement {
 
       const applyAllBtn = sec.applyAll
         ? `<div class="rpt-row">
-          <button class="rpt-apply-all" data-apply-all="${esc(sec.applyAll.cmd)}"
-            data-keys="${esc(sec.applyAll.keys.join(","))}">${esc(sec.applyAll.label)}</button>
+          ${button(sec.applyAll.label, `data-apply-all="${esc(sec.applyAll.cmd)}" data-keys="${esc(sec.applyAll.keys.join(","))}"`)}
         </div>`
         : "";
 
@@ -1637,44 +1915,44 @@ class MeshcoreRepeaterCard extends HTMLElement {
     el.innerHTML = `
       <div class="rpt-actions">${quickHtml}</div>
       <div class="rpt-form">${sectionsHtml}</div>`;
+    hydrate(el, this._hass);
+    const valueOf = (key) =>
+      String(
+        el.querySelector(`[data-setting-key="${key}"]`)?.value ?? "",
+      ).trim();
 
-    el.querySelectorAll(".rpt-actions button[data-cmd]").forEach((btn) =>
+    el.querySelectorAll(".rpt-actions [data-cmd]").forEach((btn) =>
       btn.addEventListener("click", () =>
         this._execConsoleCmd(btn.dataset.cmd, null, true),
       ),
     );
-    el.querySelectorAll("button[data-getcmd]").forEach((btn) =>
+    el.querySelectorAll("[data-getcmd]").forEach((btn) =>
       btn.addEventListener("click", () => {
         const keys = btn.dataset.getkeys ? btn.dataset.getkeys.split(",") : [];
         this._execConsoleCmd(btn.dataset.getcmd, keys.length ? keys : null);
       }),
     );
-    el.querySelectorAll("button[data-apply-idx]").forEach((btn) => {
+    el.querySelectorAll("[data-apply-idx]").forEach((btn) => {
       const s = allSettings[parseInt(btn.dataset.applyIdx, 10)];
       btn.addEventListener("click", () => {
-        const input = el.querySelector(`input[data-setting-key="${s.key}"]`);
-        const val = input?.value.trim();
+        const val = valueOf(s.key);
         if (val) this._execConsoleCmd(`${s.cmd} ${val}`);
       });
     });
-    el.querySelectorAll("button[data-apply-all]").forEach((btn) => {
+    el.querySelectorAll("[data-apply-all]").forEach((btn) => {
       const cmd = btn.dataset.applyAll;
       const keys = btn.dataset.keys.split(",");
       btn.addEventListener("click", () => {
-        const vals = keys.map(
-          (k) =>
-            el.querySelector(`input[data-setting-key="${k}"]`)?.value.trim() ||
-            "",
-        );
+        const vals = keys.map(valueOf);
         if (vals.every((v) => v))
           this._execConsoleCmd(`${cmd} ${vals.join(",")}`);
       });
     });
-    el.querySelectorAll("input[data-setting-idx]").forEach((input) => {
+    el.querySelectorAll("[data-setting-idx]").forEach((input) => {
       input.addEventListener("keydown", (e) => {
         if (e.key !== "Enter") return;
         const s = allSettings[parseInt(input.dataset.settingIdx, 10)];
-        const val = input.value.trim();
+        const val = valueOf(s.key);
         if (s?.cmd && val) this._execConsoleCmd(`${s.cmd} ${val}`);
       });
     });
@@ -1727,17 +2005,25 @@ class MeshcoreRepeaterCard extends HTMLElement {
   }
 
   async _subscribeConsole() {
-    if (this._consoleUnsub || !this._hass?.connection) return;
+    if (this._consoleUnsub || this._subscribing || !this._hass?.connection)
+      return;
+    this._subscribing = true;
     try {
       this._consoleUnsub = await this._hass.connection.subscribeEvents(
         (event) => this._onConsoleEvent(event),
         "meshcore_message",
       );
+      if (!this.isConnected) {
+        this._consoleUnsub();
+        this._consoleUnsub = null;
+      }
     } catch (err) {
       console.warn(
         "meshcore-repeater-card: console event subscription failed",
         err,
       );
+    } finally {
+      this._subscribing = false;
     }
   }
 
@@ -1749,142 +2035,231 @@ class MeshcoreRepeaterCard extends HTMLElement {
       return;
     const r = this._selected();
     if (!r) return;
-    const senderName = (d.sender_name || "").toLowerCase();
-    const rName = r.name.toLowerCase();
-    if (senderName !== rName) return;
+    // The name can differ (renamed in HA, or not unique), the key can't.
+    const from = String(d.pubkey_prefix || "").toLowerCase();
+    if (
+      from
+        ? !from.startsWith(r.pubkey10)
+        : (d.sender_name || "").toLowerCase() !== r.name.toLowerCase()
+    )
+      return;
+    this._loadConsoleLog();
     const msg = d.message || "";
-    this._consoleLog.push({ cls: "cl-recv", text: `← ${msg}` });
-    this._appendConsoleLog();
-    if (this._pendingGet) {
-      const keys = this._pendingGet;
-      this._pendingGet = null;
-      this._populateSettingInputs(keys, msg);
-    }
-    if (this._pendingToast) {
-      this._pendingToast = false;
-      this._showToast(msg.replace(/^>\s*/, "").trim());
-    }
+    const text = msg.replace(/^>\s*/, "").trim();
+    // Replies don't name their command; they come in the order of sending.
+    const waiting = this._awaiting.shift();
+    clearTimeout(waiting?.timer);
+    const entry = waiting?.entry || { ts: Date.now() };
+    if (!waiting) this._consoleLog.push(entry);
+    const failed = waiting && /^(err|unknown|\?\?)/i.test(text);
+    entry.status = failed ? "err" : "ok";
+    // "password" echoes the new one.
+    entry[failed ? "error" : "output"] = waiting?.secret
+      ? text.replaceAll(waiting.secret, "••••")
+      : text;
+    this._updateConsole();
+    if (waiting?.keys) this._populateSettingInputs(waiting.keys, msg);
+    if (waiting?.toast) this._showToast(text);
   }
 
   _showToast(msg) {
-    const el = this.shadowRoot.getElementById("rpt-toast");
-    if (!el) return;
-    el.textContent = msg;
-    el.classList.add("show");
-    clearTimeout(this._toastTimer);
-    this._toastTimer = setTimeout(() => el.classList.remove("show"), 4000);
+    notify(this, msg);
   }
 
   _populateSettingInputs(keys, response) {
     const el = this.shadowRoot.getElementById("settings");
     if (!el) return;
+    // "Error: unsupported", "Unknown command" or "??: key" is not a value.
+    if (/^\s*(err|unknown|\?\?)/i.test(response)) return;
     const trimmed = response.trim().replace(/^>\s*/, "");
     if (keys.length === 1) {
-      const input = el.querySelector(`input[data-setting-key="${keys[0]}"]`);
-      if (input) input.value = trimmed;
+      setField(
+        el.querySelector(`[data-setting-key="${keys[0]}"]`),
+        trimmed.replace(/^([\d.]+)%$/, "$1"),
+      );
     } else {
       // Multi-value response (e.g. "get radio" → "869525000,250,10,5")
       const parts = trimmed.split(",").map((p) => p.trim());
       keys.forEach((key, i) => {
-        const input = el.querySelector(`input[data-setting-key="${key}"]`);
-        if (input) input.value = parts[i] ?? "";
+        setField(el.querySelector(`[data-setting-key="${key}"]`), parts[i]);
       });
     }
   }
 
-  async _execConsoleCmd(cmd, pendingGetKeys = null, showToast = false) {
-    if (!cmd.trim()) return;
+  // Only a hint: the companion stamps its messages and adverts with this clock.
+  async _checkCompanionClock(entryId, entry) {
+    try {
+      const secs = Number((await this._execCommand(entryId, "get_time"))?.time);
+      if (!secs || Math.abs(secs - Date.now() / 1000) < 300) return;
+      entry.note = `The companion's own clock is wrong: ${new Date(secs * 1000).toLocaleString()}`;
+      this._updateConsole();
+    } catch {
+      // Not worth failing the command for.
+    }
+  }
+
+  async _execConsoleCmd(cmd, keys = null, toast = false) {
+    cmd = cmd.trim();
+    if (!cmd) return;
+    this._loadConsoleLog();
     const r = this._selected();
+    const secret = SECRET_CMD.exec(cmd);
+    const entry = {
+      cmd: secret ? `${secret[1]} ••••` : cmd,
+      status: "pending",
+      ts: Date.now(),
+    };
+    this._consoleLog.push(entry);
+    this._updateConsole();
+    const fail = (error) => {
+      entry.status = "err";
+      entry.error = error;
+      this._updateConsole();
+    };
+    if (!r) return fail("No repeater selected.");
     const entryId = await this._resolveEntryId();
-    if (!r) {
-      this._consoleLog.push({ cls: "cl-err", text: "No repeater selected." });
-      this._appendConsoleLog();
-      return;
-    }
-    if (!entryId) {
-      this._consoleLog.push({
-        cls: "cl-err",
-        text: "entry_id unknown — add entry_id: <id> to card config.",
-      });
-      this._appendConsoleLog();
-      return;
-    }
+    if (!entryId)
+      return fail("entry_id unknown — add entry_id: <id> to card config.");
     // Push to history (skip consecutive duplicate, cap at 50).
-    if (this._consoleHistory[this._consoleHistory.length - 1] !== cmd) {
+    if (!secret && this._consoleHistory[this._consoleHistory.length - 1] !== cmd) {
       this._consoleHistory.push(cmd);
       if (this._consoleHistory.length > 50) this._consoleHistory.shift();
       try { localStorage.setItem("meshcore_rpt_cmd_history", JSON.stringify(this._consoleHistory)); } catch {}
     }
     this._historyIdx = -1;
 
-    this._consoleLog.push({ cls: "cl-sent", text: `→ ${cmd}` });
-    this._appendConsoleLog();
     this._consoleEntryId = entryId;
+    let waiting = null;
     try {
       // A login that gets no reply is not fatal (the session may still be
       // open), so note it and let the command itself decide.
-      try {
-        await this._execCommand(
-          entryId,
-          `send_login_sync "${r.name}" "${this._config.login_password ?? ""}"`,
-        );
-      } catch (err) {
-        this._consoleLog.push({
-          cls: "cl-err",
-          text: `Login: ${err?.message || String(err)}`,
-        });
-        this._appendConsoleLog();
+      const password = this._config.login_password ?? "";
+      const loginKey = JSON.stringify([entryId, r.pubkey10, password]);
+      if (this._loginKey !== loginKey) {
+        try {
+          await this._execCommand(
+            entryId,
+            `send_login_sync ${r.pubkey10} ${quoteArg(password)}`,
+          );
+          this._loginKey = loginKey;
+        } catch (err) {
+          entry.note = `Login: ${err?.message || String(err)}`;
+          this._updateConsole();
+        }
       }
-      // Set response handlers only after login completes so the login
-      // response doesn't consume them before the command response arrives.
-      if (pendingGetKeys) this._pendingGet = pendingGetKeys;
-      if (showToast) this._pendingToast = true;
-      await this._execCommand(entryId, `send_cmd "${r.name}" "${cmd}"`);
+      // "clock sync" would set the repeater to the companion's clock, which
+      // can be wrong, so send the actual time instead.
+      const sync = /^clock sync$/i.test(cmd);
+      if (sync) await this._checkCompanionClock(entryId, entry);
+      const text = sync ? `time ${Math.floor(Date.now() / 1000)}` : cmd;
+      const replies = !NO_REPLY_CMD.test(cmd);
+      if (replies) {
+        // Only now, so the login's response isn't taken for the reply, yet
+        // before the send: the reply can beat the service response.
+        waiting = {
+          entry,
+          keys,
+          toast,
+          secret: secret && cmd.slice(secret[1].length).trim(),
+        };
+        waiting.timer = setTimeout(() => {
+          // The session may have expired, or the repeater rebooted.
+          this._loginKey = null;
+          this._stopWaiting(waiting);
+          fail("No reply within 30 seconds.");
+        }, REPLY_TIMEOUT);
+        this._awaiting.push(waiting);
+      }
+      await this._execCommand(
+        entryId,
+        `send_cmd ${r.pubkey10} ${quoteArg(text)}`,
+      );
+      if (!replies) {
+        this._loginKey = null;
+        entry.status = "ok";
+        entry.output = "Sent. The repeater doesn't reply to this command.";
+        this._updateConsole();
+        if (toast) this._showToast("Sent");
+      }
     } catch (err) {
-      this._pendingGet = null;
-      this._pendingToast = false;
-      this._consoleLog.push({
-        cls: "cl-err",
-        text: `Error: ${err?.message || String(err)}`,
-      });
-      this._appendConsoleLog();
+      this._stopWaiting(waiting);
+      this._loginKey = null;
+      fail(err?.message || String(err));
+      if (toast) this._showToast(`✗ ${entry.error}`);
     }
+  }
+
+  _stopWaiting(waiting) {
+    if (!waiting) return;
+    clearTimeout(waiting.timer);
+    const i = this._awaiting.indexOf(waiting);
+    if (i >= 0) this._awaiting.splice(i, 1);
+  }
+
+  // Each repeater has its own log, kept for the browser session.
+  _loadConsoleLog() {
+    const pk = this._selected()?.pubkey10 || "";
+    if (pk === this._consoleFor) return;
+    this._consoleFor = pk;
+    for (const w of this._awaiting.splice(0)) clearTimeout(w.timer);
+    try {
+      this._consoleLog =
+        JSON.parse(sessionStorage.getItem(`meshcore_rpt_console:${pk}`)) || [];
+    } catch {
+      this._consoleLog = [];
+    }
+    for (const e of this._consoleLog)
+      if (e.status === "pending") {
+        e.status = "err";
+        e.error = "Console closed before a reply came.";
+      }
   }
 
   _renderConsole() {
     const el = this.shadowRoot.getElementById("console");
     if (!el) return;
-    const logHtml = this._consoleLog.length
-      ? this._consoleLog.map((e) => `<div class="${esc(e.cls)}">${esc(e.text)}</div>`).join("")
-      : `<div class="cl-help">
-          <div class="cl-help-title">CLI Console</div>
-          <div class="cl-help-desc">Send commands directly to the repeater. Type a command below or use one of the quick-action buttons in the Settings tab.</div>
-          <div class="cl-help-cmds">
-            <span>ver</span><span>clock</span><span>advert</span><span>neighbors</span>
-            <span>get radio</span><span>get name</span><span>get tx</span>
-            <span>reboot</span><span>clkreboot</span>
+    const admin = this._hass?.user?.is_admin !== false;
+    el.innerHTML = `<div class="console-pane">
+      ${commandList(`Available Commands${admin ? "" : " (administrators only)"}`, REPEATER_COMMANDS)}
+      <div class="console-main">
+        <div class="console-head">
+          <div class="console-head-info">
+            <div class="console-title">Console</div>
+            <div class="console-count"></div>
           </div>
-          <div class="cl-help-desc" style="margin-top:8px">Use ↑ ↓ arrow keys to navigate command history.</div>
-        </div>`;
-    el.innerHTML = `
-      <div class="console-log" id="console-log">${logHtml}</div>
-      <div class="console-input">
-        <input type="text" id="console-input" placeholder="ver / reboot / clkreboot ..." autocomplete="off" spellcheck="false"/>
-        <button id="console-send">Send</button>
-      </div>`;
-    const input = el.querySelector("#console-input");
-    const send = el.querySelector("#console-send");
-    const logEl = el.querySelector("#console-log");
-    if (logEl) logEl.scrollTop = logEl.scrollHeight;
+          ${iconButton("mdi:delete-sweep", "Clear log", 'data-action="clear-console"')}
+        </div>
+        <div class="console-log"></div>
+        <div class="console-input-wrap">
+          <span class="console-prompt-label">&gt;</span>
+          <input class="console-input" placeholder="Enter repeater command…" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-bwignore />
+          ${button("Run", 'class="console-send-btn"', { kind: "primary" })}
+        </div>
+      </div>
+    </div>`;
+    this._updateConsole();
+    const input = el.querySelector(".console-input");
+    const run = () => {
+      const cmd = input.value.trim();
+      input.value = "";
+      this._execConsoleCmd(cmd);
+    };
+    onCommandPick(el, (text) => {
+      input.value = text;
+      input.focus();
+    });
+    el.querySelector('[data-action="clear-console"]').addEventListener(
+      "click",
+      () => {
+        this._consoleLog = [];
+        this._updateConsole();
+      },
+    );
+    el.querySelector(".console-send-btn").addEventListener("click", run);
     input.addEventListener("keydown", (e) => {
       if (e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();
-        const cmd = input.value.trim();
-        if (cmd) {
-          input.value = "";
-          this._historyIdx = -1;
-          this._execConsoleCmd(cmd);
-        }
+        run();
         return;
       }
       const hist = this._consoleHistory;
@@ -1909,33 +2284,28 @@ class MeshcoreRepeaterCard extends HTMLElement {
         input.setSelectionRange(input.value.length, input.value.length);
       }
     });
-    send.addEventListener("click", () => {
-      const cmd = input.value.trim();
-      if (cmd) {
-        input.value = "";
-        this._execConsoleCmd(cmd);
-      }
-    });
   }
 
-  _appendConsoleLog() {
-    try { sessionStorage.setItem("meshcore_rpt_console_log", JSON.stringify(this._consoleLog.slice(-200))); } catch {}
-    const logEl = this.shadowRoot.getElementById("console-log");
-    if (logEl) {
-      if (this._consoleLog.length === 1) {
-        // First entry — clear helper text and do a full render.
-        this._renderConsole();
-        return;
-      }
-      const last = this._consoleLog[this._consoleLog.length - 1];
-      const div = document.createElement("div");
-      div.className = last.cls;
-      div.textContent = last.text;
-      logEl.appendChild(div);
-      logEl.scrollTop = logEl.scrollHeight;
-    } else {
-      this._renderConsole();
-    }
+  // Shows and saves the log, leaving a half-typed command alone.
+  _updateConsole() {
+    this._loadConsoleLog();
+    const log = this._consoleLog;
+    if (log.length > 50) log.splice(0, log.length - 50);
+    if (this._consoleFor)
+      try {
+        sessionStorage.setItem(
+          `meshcore_rpt_console:${this._consoleFor}`,
+          JSON.stringify(log),
+        );
+      } catch {}
+    const el = this.shadowRoot.querySelector(".console-log");
+    if (!el) return;
+    this.shadowRoot.querySelector(".console-count").textContent =
+      `${log.length} command${log.length === 1 ? "" : "s"}`;
+    if (log.length) renderConsoleEntries(el, log);
+    else
+      el.innerHTML = `<div class="console-empty">No commands yet.<br>Type a repeater command below and press Enter.<br><span style="opacity:0.55">e.g. <code>ver</code> · <code>get radio</code></span></div>`;
+    el.scrollTop = el.scrollHeight;
   }
 
   getCardSize() {
@@ -1956,229 +2326,111 @@ if (!customElements.get("meshcore-repeater-card"))
 
 /* ───────────────────────── Visual editor ───────────────────────── */
 
-const EDITOR_STYLE = `
-  :host { display: block; font-family: 'Inter', 'Segoe UI', system-ui, sans-serif; }
-  .ed { display: flex; flex-direction: column; gap: 12px; padding: 4px 2px 8px; }
-  .ed h4 {
-    margin: 4px 0 -2px; font-size: 13px; font-weight: 700;
-    color: var(--primary-text-color, #1f2937);
-  }
-  .ed label {
-    display: flex; flex-direction: column; gap: 4px;
-    font-size: 12px; font-weight: 600;
-    color: var(--secondary-text-color, #64748b);
-  }
-  .ed .row { display: flex; gap: 10px; flex-wrap: wrap; }
-  .ed .row > label { flex: 1 1 160px; }
-  .ed input, .ed select {
-    background: var(--card-background-color, #fff);
-    border: 1px solid var(--divider-color, #e5e7eb);
-    border-radius: 6px;
-    padding: 7px 10px;
-    color: var(--primary-text-color, #1f2937);
-    font-size: 13px;
-    outline: none; font-family: inherit;
-  }
-  .ed input:focus, .ed select:focus { border-color: var(--primary-color, #03a9f4); }
-  .ed .help { font-size: 11px; color: var(--secondary-text-color, #64748b); margin-top: -4px; }
-  .ed .checks {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-    gap: 6px;
-  }
-  .ed .checks label {
-    flex-direction: row; align-items: center; gap: 6px; font-weight: 500;
-  }
-  .ed .checks input { width: 16px; height: 16px; accent-color: var(--primary-color, #03a9f4); }
-`;
+class MeshcoreRepeaterCardEditor extends NativeCardEditor {
+  labels = {
+    repeater: "Repeater",
+    title: "Title",
+    hours: "History window",
+    entry_id: "MeshCore device",
+    login_password: "Login password",
+    stats: "Stat tiles",
+    charts: "Charts",
+  };
+  helpers = {
+    repeater: "The first repeater found is used when empty.",
+    title: "Defaults to the repeater's name.",
+    entry_id: "Only needed if auto-detection fails.",
+    login_password: "Admin password of the repeater. Empty if it has none.",
+  };
 
-class MeshcoreRepeaterCardEditor extends HTMLElement {
-  constructor() {
-    super();
-    this.attachShadow({ mode: "open" });
-    this._config = {};
-    this._hass = null;
-    this._discovered = [];
-  }
-
-  set hass(hass) {
-    this._hass = hass;
-    this._discover();
-    this._render();
-  }
-
-  setConfig(config) {
-    // Preserve `type` and any other top-level keys we don't manage so the
-    // emitted config-changed event always carries them — Lovelace rejects
-    // configs without `type` ("Nie wprowadzono typu." / "No type provided").
-    this._originalConfig = config ? { ...config } : {};
-    this._config = {
-      repeater: config?.repeater || "",
-      title: config?.title || "",
-      hours: Number(config?.hours) || 24,
-      charts: Array.isArray(config?.charts)
-        ? config.charts.slice()
-        : DEFAULT_CHART_KEYS.slice(),
-      stats: Array.isArray(config?.stats)
-        ? config.stats.slice()
-        : DEFAULT_STAT_KEYS.slice(),
-      entry_id: config?.entry_id || "",
-      login_password: config?.login_password ?? "",
+  schema() {
+    const metrics = {
+      select: {
+        multiple: true,
+        reorder: true,
+        mode: "dropdown",
+        options: Object.entries(STAT_META).map(([value, m]) => ({
+          value,
+          label: `${m.label} (${value})`,
+        })),
+      },
     };
-    if (!this._emitting) this._render();
+    const repeaters = discoverRepeaters(this._hass.states)
+      .map((r) => ({
+        value: r.pubkey10,
+        label: `${r.name} (${r.pubkey10.slice(0, 6)})`,
+      }))
+      .sort((a, b) => a.label.localeCompare(b.label));
+    return [
+      {
+        name: "repeater",
+        selector: {
+          // Free text stays possible: a prefix or name set in YAML.
+          select: { mode: "dropdown", custom_value: true, options: repeaters },
+        },
+      },
+      {
+        name: "",
+        type: "grid",
+        schema: [
+          { name: "title", selector: { text: {} } },
+          {
+            name: "hours",
+            selector: {
+              number: { min: 1, max: 720, mode: "box", unit_of_measurement: "h" },
+            },
+          },
+        ],
+      },
+      { name: "stats", selector: metrics },
+      { name: "charts", selector: metrics },
+      {
+        name: "",
+        type: "expandable",
+        flatten: true,
+        title: "Settings and console access",
+        schema: [
+          {
+            name: "entry_id",
+            selector: { config_entry: { integration: "meshcore" } },
+          },
+          { name: "login_password", selector: { text: { type: "password" } } },
+        ],
+      },
+    ];
   }
 
-  _discover() {
-    if (!this._hass?.states) return;
-    const re = /^sensor\.meshcore_([a-f0-9]{10})_/i;
-    const seen = new Map();
-    for (const id of Object.keys(this._hass.states)) {
-      const m = id.match(re);
-      if (!m) continue;
-      const pk = m[1].toLowerCase();
-      const fn = this._hass.states[id]?.attributes?.friendly_name || "";
-      const nm = fn.match(/MeshCore Repeater:\s*(.+?)\s*\(/i);
-      if (!seen.has(pk))
-        seen.set(pk, nm ? nm[1].trim() : `Repeater ${pk.slice(0, 6)}`);
-    }
-    this._discovered = Array.from(seen.entries()).map(([pubkey10, name]) => ({
-      pubkey10,
-      name,
-    }));
-    this._discovered.sort((a, b) => a.name.localeCompare(b.name));
+  toForm(c) {
+    return {
+      repeater: c.repeater || "",
+      title: c.title || "",
+      hours: Number(c.hours) || 24,
+      stats: Array.isArray(c.stats) ? c.stats : DEFAULT_STAT_KEYS.slice(),
+      charts: Array.isArray(c.charts) ? c.charts : DEFAULT_CHART_KEYS.slice(),
+      entry_id: c.entry_id || "",
+      login_password: c.login_password ?? "",
+    };
   }
 
-  _emit() {
-    // Start from the ORIGINAL config so we preserve `type` and any other
-    // top-level keys (view_layout, visibility, card_mod overrides …) the
-    // Lovelace round-trip expects. Then layer our managed fields on top.
-    const out = { ...(this._originalConfig || {}) };
-    out.type =
-      (this._originalConfig && this._originalConfig.type) ||
-      "custom:meshcore-repeater-card";
-
-    // Reset the keys we manage (so removing a value clears the YAML field).
-    delete out.repeater;
-    delete out.title;
-    delete out.hours;
-    delete out.stats;
-    delete out.charts;
-    delete out.entry_id;
-    delete out.login_password;
-
-    if (this._config.repeater)
-      out.repeater = String(this._config.repeater).toLowerCase();
-    if (this._config.title) out.title = this._config.title;
-    if (this._config.hours && this._config.hours !== 24)
-      out.hours = Number(this._config.hours);
-    if (this._config.entry_id) out.entry_id = this._config.entry_id;
-    if (this._config.login_password)
-      out.login_password = this._config.login_password;
-    const stats = (this._config.stats || []).filter(Boolean);
-    if (stats.length && stats.join(",") !== DEFAULT_STAT_KEYS.join(","))
-      out.stats = stats;
-    const charts = (this._config.charts || []).filter(Boolean);
-    if (charts.length && charts.join(",") !== DEFAULT_CHART_KEYS.join(","))
-      out.charts = charts;
-    this._emitting = true;
-    this.dispatchEvent(
-      new CustomEvent("config-changed", {
-        detail: { config: out },
-        bubbles: true,
-        composed: true,
-      }),
-    );
-    this._emitting = false;
-  }
-
-  _capture() {
-    const root = this.shadowRoot;
-    const get = (n) => root.querySelector(`[name="${n}"]`);
-    this._config.repeater = get("repeater")?.value || "";
-    this._config.title = get("title")?.value || "";
-    this._config.hours = Number(get("hours")?.value) || 24;
-    this._config.entry_id = get("entry_id")?.value.trim() || "";
-    this._config.login_password = get("login_password")?.value ?? "";
-    this._config.charts = Array.from(
-      root.querySelectorAll("input[data-charts]:checked"),
-    ).map((cb) => cb.value);
-    this._config.stats = Array.from(
-      root.querySelectorAll("input[data-stats]:checked"),
-    ).map((cb) => cb.value);
-  }
-
-  _render() {
-    const c = this._config;
-    const repOptions = `
-      <option value="">— auto-detect —</option>
-      ${this._discovered
-        .map(
-          (r) =>
-            `<option value="${r.pubkey10}" ${r.pubkey10 === c.repeater ? "selected" : ""}>${esc(r.name)} (${r.pubkey10.slice(0, 6)})</option>`,
-        )
-        .join("")}`;
-    const allKeys = Object.keys(STAT_META);
-    const statSet = new Set(c.stats || []);
-    const chartSet = new Set(c.charts || []);
-    const statChecks = allKeys
-      .map(
-        (k) => `
-      <label><input type="checkbox" data-stats value="${k}" ${statSet.has(k) ? "checked" : ""}/> ${esc(STAT_META[k].label)} <small style="color:var(--secondary-text-color)">${k}</small></label>
-    `,
-      )
-      .join("");
-    const chartChecks = allKeys
-      .map(
-        (k) => `
-      <label><input type="checkbox" data-charts value="${k}" ${chartSet.has(k) ? "checked" : ""}/> ${esc(STAT_META[k].label)} <small style="color:var(--secondary-text-color)">${k}</small></label>
-    `,
-      )
-      .join("");
-
-    this.shadowRoot.innerHTML = `
-      <style>${EDITOR_STYLE}</style>
-      <div class="ed">
-        <h4>Repeater</h4>
-        <div class="row">
-          <label>Repeater
-            <select name="repeater">${repOptions}</select>
-          </label>
-          <label>Title (optional)
-            <input type="text" name="title" value="${esc(c.title || "")}" placeholder="defaults to repeater name"/>
-          </label>
-          <label>History window (hours)
-            <input type="number" name="hours" min="1" max="720" value="${c.hours || 24}"/>
-          </label>
-        </div>
-        <div class="help">Auto-detect picks the first repeater found in HA's entity registry.</div>
-
-        <h4>CLI Console</h4>
-        <div class="row">
-          <label>Entry ID (optional)
-            <input type="text" name="entry_id" value="${esc(c.entry_id || "")}" placeholder="auto-detected"/>
-          </label>
-          <label>Login Password
-            <input type="password" name="login_password" value="${esc(c.login_password || "")}" placeholder="leave blank if none"/>
-          </label>
-        </div>
-        <div class="help">Entry ID only needed if auto-detection fails. Password is the admin password set on the repeater (blank = no password).</div>
-
-        <h4>Stat tiles</h4>
-        <div class="checks">${statChecks}</div>
-
-        <h4>Charts</h4>
-        <div class="checks">${chartChecks}</div>
-      </div>`;
-
-    const root = this.shadowRoot;
-    root.querySelectorAll("input, select").forEach((el) => {
-      const ev =
-        el.tagName === "SELECT" || el.type === "checkbox" ? "change" : "input";
-      el.addEventListener(ev, () => {
-        this._capture();
-        this._emit();
-      });
-    });
+  toConfig(d, out) {
+    out.type ||= "custom:meshcore-repeater-card";
+    // Defaults and empty values are left out to keep the YAML short.
+    const set = (key, value, keep) => {
+      if (keep) out[key] = value;
+      else delete out[key];
+    };
+    const list = (key, defaults) => {
+      const v = (d[key] || []).filter(Boolean);
+      set(key, v, v.length && v.join() !== defaults.join());
+    };
+    set("repeater", String(d.repeater || "").toLowerCase(), d.repeater);
+    set("title", d.title, d.title);
+    set("hours", Number(d.hours), d.hours && Number(d.hours) !== 24);
+    set("entry_id", d.entry_id, d.entry_id);
+    set("login_password", d.login_password, d.login_password);
+    list("stats", DEFAULT_STAT_KEYS);
+    list("charts", DEFAULT_CHART_KEYS);
+    return out;
   }
 }
 

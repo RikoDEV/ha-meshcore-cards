@@ -49,7 +49,28 @@ if (!customElements.get("home-assistant")) {
   ]);
 }
 
-const CHAT_CARD_VERSION = "2.3.3";
+// The ?v= of this file also busts the cache of the shared module.
+const {
+  CONSOLE_STYLE,
+  NATIVE_STYLE,
+  NativeCardEditor,
+  alertBox,
+  button,
+  commandList,
+  field,
+  hydrate,
+  iconButton,
+  loadNative,
+  notify,
+  onCommandPick,
+  onTab,
+  renderConsoleEntries,
+  tabs,
+} = await import(
+  new URL(`meshcore-native.js${new URL(import.meta.url).search}`, import.meta.url)
+);
+
+const CHAT_CARD_VERSION = "2.4.0";
 console.info(
   `%c MESHCORE-CHAT-CARD %c v${CHAT_CARD_VERSION} `,
   "color:#fff;background:#1976d2;font-weight:700;padding:2px 4px;border-radius:3px 0 0 3px",
@@ -103,6 +124,20 @@ function colorForName(name) {
 const iconStyle = (color) =>
   `background:${color}22;color:${color};border:1.5px solid ${color}44`;
 
+// When a contact was last heard (epoch seconds), or 0 if there is no telling.
+// `lastmod` is stamped by the companion's clock and `last_advert` by the
+// sender's, and either can be years off. So lastmod is aged against the
+// companion's own idea of "now".
+function lastHeard(c, companionTime) {
+  const now = Date.now() / 1000;
+  const advert = c.last_advert <= now + 300 ? c.last_advert || 0 : 0;
+  if (c.lastmod && c.lastmod <= companionTime + 300)
+    return Math.min(now, Math.max(now - (companionTime - c.lastmod), advert));
+  // Stamped before the companion's clock was set back: only a plausible
+  // advert time is left.
+  return now - advert < 365 * 86400 ? advert : 0;
+}
+
 function relativeTime(ts) {
   if (!ts) return "—";
   const diff = Math.max(0, Math.floor((Date.now() - ts) / 1000));
@@ -133,6 +168,134 @@ async function sha256Hex32(text) {
   }
   return _sha256JsHex(bytes).slice(0, 32);
 }
+
+// Fixed key of the firmware's Public channel.
+const PUBLIC_CHANNEL_KEY = "8b3387e9c5cdea6ac9e5edbaa115cd72";
+const isPublicName = (name) => /^public$/i.test(name);
+
+// Key for a channel that is about to be written to the device. Hashtag keys
+// come from the name by design. A private channel must not: anyone who knows
+// the name could read it, so it gets the key the user typed or a random one.
+// Returns { key, generated }.
+async function channelKeyFor(name, typed) {
+  const key = String(typed || "").trim().toLowerCase();
+  if (name.startsWith("#")) {
+    if (key)
+      throw new Error("a #hashtag channel takes its key from the name; leave the key empty");
+    return { key: await sha256Hex32(name), generated: false };
+  }
+  if (key) {
+    if (!/^[0-9a-f]{32}$/.test(key))
+      throw new Error("the key must be 32 hex characters");
+    return { key, generated: false };
+  }
+  if (isPublicName(name)) return { key: PUBLIC_CHANNEL_KEY, generated: false };
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return { key: _bytesToHex(bytes), generated: true };
+}
+
+// Quote one argument for the integration's shell-style command parser.
+const quoteArg = (v) =>
+  `"${String(v ?? "").replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+
+const TELEMETRY_MODES = [
+  [0, "Nobody"],
+  [1, "Contacts with permission"],
+  [2, "Everyone"],
+];
+
+// One-value companion settings, drawn as a select with its own Apply button.
+// `cli` settings go through the companion firmware's own CLI (1.18 and later);
+// the rest are commands of the meshcore library. A setting the device did not
+// report is not shown, so Apply can never overwrite a value nobody has seen.
+const DEVICE_SELECTS = [
+  {
+    section: "radio",
+    key: "rxGain",
+    label: "RX boost gain",
+    cli: "radio.rxgain",
+    help: "Boosted receive gain of the radio chip.",
+  },
+  {
+    section: "radio",
+    key: "femRxGain",
+    label: "External amplifier RX gain",
+    cli: "radio.fem.rxgain",
+    help: "Receive amplifier in front of the radio chip, on boards that have one.",
+  },
+  {
+    section: "radio",
+    key: "cad",
+    label: "Listen before transmit (CAD)",
+    cli: "cad",
+    help: "Checks that the channel is free before sending.",
+  },
+  {
+    section: "location",
+    key: "advertLocPolicy",
+    label: "Location in adverts",
+    command: "set_advert_loc_policy",
+    options: [
+      [0, "Do not share"],
+      [1, "Share"],
+    ],
+  },
+  {
+    section: "mesh",
+    key: "pathHashMode",
+    label: "Path hash mode",
+    command: "set_path_hash_mode",
+    options: [
+      [0, "0 — 1 byte, 256 IDs"],
+      [1, "1 — 2 bytes, 65 536 IDs (fw ≥ 1.14)"],
+      [2, "2 — 3 bytes, 16 M IDs (fw ≥ 1.14)"],
+    ],
+    help: "Hash size per hop. Modes 1–2 require fw ≥ 1.14 on all repeaters.",
+  },
+  {
+    section: "mesh",
+    key: "multiAcks",
+    label: "Extra acknowledgements",
+    command: "set_multi_acks",
+    options: [
+      [0, "Off"],
+      [1, "On"],
+    ],
+    help: "Sends an additional ACK for received direct messages.",
+  },
+  {
+    section: "telemetry",
+    key: "telemetryBase",
+    label: "Battery and basic telemetry",
+    command: "set_telemetry_mode_base",
+    options: TELEMETRY_MODES,
+  },
+  {
+    section: "telemetry",
+    key: "telemetryLoc",
+    label: "Location",
+    command: "set_telemetry_mode_loc",
+    options: TELEMETRY_MODES,
+  },
+  {
+    section: "telemetry",
+    key: "telemetryEnv",
+    label: "Environment sensors",
+    command: "set_telemetry_mode_env",
+    options: TELEMETRY_MODES,
+  },
+];
+
+// Bits of the companion's auto-add setting (AUTO_ADD_* in the firmware).
+const AUTO_ADD_BITS = [
+  [0x02, "Companions"],
+  [0x04, "Repeaters"],
+  [0x08, "Room servers"],
+  [0x10, "Sensors"],
+  [0x01, "Replace the oldest non-favourite when full"],
+];
+
+const MC_MAX_NAME_BYTES = 31;
 
 function _utf8Bytes(str) {
   if (typeof TextEncoder !== "undefined") return new TextEncoder().encode(str);
@@ -243,113 +406,45 @@ function _sha256JsHex(bytes) {
 
 const STYLE = `
   :host {
-    /*
-     * Map our internal palette onto the active HA theme.
-     * HA exposes its full palette as CSS custom properties on :root / the
-     * document, which cascade into shadow DOM through :host.  We re-publish
-     * them under short names so the rest of the stylesheet doesn't need to
-     * change.  Hardcoded fallbacks kick in only when the HA vars are absent
-     * (e.g. in a plain browser preview).
-     *
-     * Surface hierarchy (dark example → light equivalent):
-     *   --bg   page/app bg      --primary-background-color   #111 → #fafafa
-     *   --bg2  sidebar surface  --card-background-color      #1c1c1e → #fff
-     *   --bg3  chat area        --secondary-background-color #202020 → #f3f4f6
-     *   --bg4  active row       slight primary tint on --bg3
-     */
-    --bg:       var(--primary-background-color,   #0d0f10);
-    --bg2:      var(--card-background-color,       #161a1d);
-    --bg3:      var(--secondary-background-color,  #1e2428);
-    /* Active / hover rows: subtle primary tint. HA provides --rgb-primary-color
-       as "r,g,b" so we can use it in rgba() without color-mix(). */
-    --bg4:      rgba(var(--rgb-primary-color, 56,189,248), 0.07);
+    --bg:       var(--primary-background-color);
+    --bg2:      var(--card-background-color);
+    --bg3:      var(--secondary-background-color);
+    --bg4:      color-mix(in srgb, var(--primary-color) 7%, transparent);
 
-    --border:   var(--divider-color,              #2a3038);
+    --border:   var(--divider-color);
 
-    --text:     var(--primary-text-color,         #e2e8f0);
-    --text2:    var(--secondary-text-color,       #94a3b8);
-    --text3:    var(--disabled-text-color,        #64748b);
+    --text:     var(--primary-text-color);
+    --text2:    var(--secondary-text-color);
+    --text3:    var(--secondary-text-color);
 
-    --accent:   var(--primary-color,              #38bdf8);
-    /* Tinted accent backgrounds via --rgb-primary-color */
-    --accent-bg: rgba(var(--rgb-primary-color, 56,189,248), 0.12);
+    --accent:   var(--primary-color);
+    --accent-bg: color-mix(in srgb, var(--primary-color) 12%, transparent);
 
     /* Own-message bubble: soft primary tint */
-    --own-bg:   rgba(var(--rgb-primary-color, 56,189,248), 0.16);
-    --own-text: var(--primary-color,              #7dd3fc);
+    --own-bg:   color-mix(in srgb, var(--primary-color) 16%, transparent);
+    --own-text: var(--primary-color);
 
-    --online:   var(--success-color,              #4ade80);
-    --offline:  var(--disabled-text-color,        #475569);
-    --unread:   var(--accent-color, var(--primary-color, #f97316));
+    --online:   var(--success-color);
+    --offline:  var(--disabled-text-color);
+    --unread:   var(--accent-color, var(--primary-color));
 
     /* Border radius from HA card theme; falls back to 12px */
     --radius:        var(--ha-card-border-radius,  12px);
     --radius-sm:     8px;
     --bubble-radius: 18px; /* chat bubbles intentionally rounder than the card */
 
-    font-family: var(--mdc-typography-font-family, var(--paper-font-body1_-_font-family, 'Roboto', 'Segoe UI', system-ui, sans-serif));
+    font-family: var(--ha-font-family-body, Roboto, sans-serif);
     display: block;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
 
   .card {
-    background: var(--ha-card-background, var(--bg));
-    border-radius: var(--ha-card-border-radius, var(--radius));
-    box-shadow: var(--ha-card-box-shadow, none);
-    border: var(--ha-card-border-width, 1px) solid var(--ha-card-border-color, var(--border));
     overflow: hidden;
     display: flex;
     flex-direction: column;
-    /* Height comes from --mcc-card-height (set inline on :host from
-       config.height). Defaults to 600px, but can be any CSS length:
-       a number → px, or strings like "80vh", "100%", "min(80vh, 900px)". */
+    /* --mcc-card-height is set inline on :host from config.height: a number
+       (px) or any CSS length. */
     height: var(--mcc-card-height, 600px);
-  }
-
-  /* ── TOP TAB BAR ── */
-  .top-tab-bar {
-    display: flex;
-    border-bottom: 1px solid var(--border);
-    background: var(--bg2);
-    flex-shrink: 0;
-  }
-  .top-tab {
-    flex: 1;
-    padding: 10px 4px 8px;
-    background: none;
-    border: none;
-    border-bottom: 2px solid transparent;
-    color: var(--text2);
-    font-size: 11px;
-    font-weight: 700;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    cursor: pointer;
-    white-space: nowrap;
-    font-family: inherit;
-    outline: none;
-    transition: color 0.15s, border-color 0.15s;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 5px;
-  }
-  .top-tab:hover:not(.active) { color: var(--text); }
-  .top-tab.active { color: var(--accent); border-bottom-color: var(--accent); }
-  .top-tab-badge {
-    background: var(--accent);
-    /* Fallback for older browsers */
-    color: #fff;
-    /* oklch relative color: if accent lightness > 0.6 → black text, else → white.
-       Supported Chrome 111+, Firefox 116+, Safari 16.4+. */
-    color: oklch(from var(--accent) clamp(0, calc((0.6 - l) * 9999), 1) 0 h);
-    font-size: 10px;
-    font-weight: 700;
-    border-radius: 8px;
-    padding: 0 5px;
-    min-width: 16px;
-    text-align: center;
-    line-height: 16px;
   }
 
   /* ── MAIN CONTENT (below tab bar) ── */
@@ -370,8 +465,7 @@ const STYLE = `
 
   /* ── SIDEBAR ── */
   .sidebar {
-    width: 260px;
-    min-width: 220px;
+    width: clamp(260px, 24%, 340px);
     background: var(--bg2);
     border-right: 1px solid var(--border);
     display: flex;
@@ -379,36 +473,13 @@ const STYLE = `
     flex-shrink: 0;
   }
   .sidebar-header {
-    padding: 12px 12px 8px;
-    border-bottom: 1px solid var(--border);
-  }
-  .sidebar-title {
-    font-size: 14px;
-    font-weight: 700;
-    color: var(--text);
-    margin-bottom: 8px;
-    letter-spacing: 0.02em;
     display: flex;
     align-items: center;
-    justify-content: space-between;
+    padding: 12px 4px 4px 12px;
   }
-  .add-btn {
-    background: var(--bg3);
-    border: 1px solid var(--border);
-    color: var(--text2);
-    border-radius: 6px;
-    width: 22px; height: 22px;
-    cursor: pointer;
-    font-size: 16px;
-    line-height: 1;
-    display: flex; align-items: center; justify-content: center;
-    transition: all 0.15s;
-  }
-  .add-btn:hover { background: var(--accent-bg); color: var(--accent); border-color: var(--accent); }
-  .add-btn:disabled { opacity: 0.5; cursor: not-allowed; }
-  .add-btn.advert-btn { display: inline-flex; align-items: center; justify-content: center; }
-  .add-btn.advert-btn svg { display: block; }
-  .add-btn.broadcasting svg { animation: pulse 1.2s ease-in-out infinite; }
+  .sidebar-header .search-input { flex: 1; }
+  /* Centred on the 56px field, without the space HA keeps below it. */
+  #header-actions { display: flex; position: relative; align-self: flex-start; margin-top: 4px; }
   @keyframes pulse {
     0%, 100% { opacity: 1; transform: scale(1); }
     50%      { opacity: 0.55; transform: scale(0.85); }
@@ -417,7 +488,7 @@ const STYLE = `
   /* Advert popover (anchored under the antenna button) */
   .advert-popover {
     position: absolute;
-    top: 28px; right: 0;
+    top: 100%; right: 0;
     z-index: 40;
     background: var(--bg2);
     border: 1px solid var(--border);
@@ -428,136 +499,29 @@ const STYLE = `
     display: flex; flex-direction: column; gap: 6px;
   }
   .advert-popover h5 {
-    font-size: 11px; font-weight: 700;
+    font-size: var(--ha-font-size-s, 12px); font-weight: var(--ha-font-weight-medium, 500);
     color: var(--text2);
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
     margin-bottom: 2px;
   }
-  .advert-popover button {
-    text-align: left;
-    background: var(--bg3);
-    border: 1px solid var(--border);
-    color: var(--text);
-    border-radius: 6px;
-    padding: 7px 10px;
-    font-size: 12px;
-    font-weight: 600;
-    cursor: pointer;
-    font-family: inherit;
-    display: flex; align-items: center; gap: 8px;
-    transition: all 0.12s;
-  }
-  .advert-popover button:hover {
-    background: var(--accent-bg);
-    color: var(--accent);
-    border-color: var(--accent);
-  }
-  .advert-popover button:disabled { opacity: 0.55; cursor: not-allowed; }
-  .advert-popover button .desc {
-    color: var(--text3); font-weight: 500; font-size: 10.5px;
-    display: block; margin-top: 1px;
-  }
   .advert-popover .last-sent {
-    color: var(--text3); font-size: 10.5px; padding: 2px 2px 0;
+    color: var(--text3); font-size: var(--ha-font-size-s, 12px); padding: 2px 2px 0;
     border-top: 1px solid var(--border); margin-top: 2px; padding-top: 6px;
   }
 
-  /* Toast banner (transient feedback) */
-  .toast {
-    position: absolute;
-    left: 50%; bottom: 14px;
-    transform: translateX(-50%);
-    background: var(--bg2);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 8px 14px;
-    font-size: 12px;
-    color: var(--text);
-    box-shadow: var(--ha-card-box-shadow, 0 8px 24px rgba(0,0,0,0.35));
-    z-index: 60;
-    max-width: calc(100% - 32px);
-    pointer-events: none;
-    animation: toast-in 0.18s ease-out, toast-out 0.3s ease-in 2.7s forwards;
-  }
-  .toast.ok    { border-color: var(--success-color, #4ade80); color: var(--success-color, #86efac); }
-  .toast.err   { border-color: var(--error-color, #ef4444); color: var(--error-color, #fca5a5); }
-  @keyframes toast-in {
-    from { opacity: 0; transform: translate(-50%, 8px); }
-    to   { opacity: 1; transform: translate(-50%, 0); }
-  }
-  @keyframes toast-out {
-    to { opacity: 0; transform: translate(-50%, 8px); }
-  }
-  .search-box {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    background: var(--bg3);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 6px 10px;
-  }
-  .search-box ha-icon { color: var(--text3); flex-shrink: 0; --mdc-icon-size: 18px; }
-  .search-box input {
-    background: none; border: none; outline: none;
-    color: var(--text2); font-size: 13px; width: 100%;
-    font-family: inherit;
-  }
-  .search-box input::placeholder { color: var(--text3); }
-
-  /* Top-level Chats / Nodes selector */
-  .pane-tabs {
-    display: flex;
-    border-bottom: 1px solid var(--border);
-  }
-  .pane-tab {
-    flex: 1;
-    padding: 9px 0;
-    background: var(--bg2);
-    border: none;
-    color: var(--text3);
-    font-size: 12px;
-    font-weight: 700;
-    letter-spacing: 0.04em;
-    text-transform: uppercase;
-    cursor: pointer;
-    border-bottom: 2px solid transparent;
-    transition: all 0.15s;
-    font-family: inherit;
-  }
-  .pane-tab.active {
-    color: var(--accent);
-    border-bottom-color: var(--accent);
-    background: var(--bg3);
-  }
-  .pane-tab:hover:not(.active) { color: var(--text2); }
-
   .filter-tabs {
     display: flex;
-    gap: 4px;
-    padding: 8px 12px;
+    gap: 2px;
+    padding: 4px 12px 8px;
     border-bottom: 1px solid var(--border);
-    flex-wrap: wrap;
+    white-space: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
   }
   .filter-tab {
-    font-size: 11px;
-    font-weight: 600;
-    padding: 4px 9px;
-    border-radius: 20px;
-    cursor: pointer;
-    color: var(--text3);
-    background: none;
-    border: none;
-    transition: all 0.15s;
-    letter-spacing: 0.02em;
-    font-family: inherit;
+    --ha-button-height: 32px;
+    --button-height: 32px;
+    --mdc-button-horizontal-padding: 8px;
   }
-  .filter-tab.active {
-    background: var(--accent-bg);
-    color: var(--accent);
-  }
-  .filter-tab:hover:not(.active) { color: var(--text2); }
 
   /* Add-channel inline form */
   .add-form {
@@ -566,39 +530,8 @@ const STYLE = `
     display: flex;
     flex-direction: column;
     gap: 6px;
-    background: var(--bg3);
   }
-  .add-form-row { display: flex; gap: 6px; }
-  .add-form input {
-    flex: 1;
-    background: var(--bg2);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    color: var(--text);
-    font-size: 12px;
-    padding: 6px 8px;
-    outline: none;
-    font-family: inherit;
-  }
-  .add-form input.idx { flex: 0 0 50px; }
-  .add-form input:focus { border-color: var(--accent); }
-  .add-form button {
-    background: var(--accent);
-    color: var(--primary-background-color, #0d0f10);
-    border: none;
-    border-radius: 6px;
-    padding: 6px 10px;
-    font-size: 12px;
-    font-weight: 700;
-    cursor: pointer;
-    font-family: inherit;
-  }
-  .add-form button.cancel {
-    background: var(--bg2);
-    color: var(--text2);
-    border: 1px solid var(--border);
-  }
-  .add-form .hint { color: var(--text3); font-size: 10px; }
+  .add-form .hint { color: var(--text3); font-size: var(--ha-font-size-s, 12px); }
 
   .channel-list {
     flex: 1;
@@ -625,11 +558,10 @@ const STYLE = `
     display: flex;
     align-items: center;
     justify-content: center;
-    font-size: 13px;
-    font-weight: 700;
+    font-size: var(--ha-font-size-m, 14px);
+    font-weight: var(--ha-font-weight-medium, 500);
     color: #fff;
     flex-shrink: 0;
-    letter-spacing: -0.5px;
     position: relative;
   }
   .presence-dot {
@@ -643,15 +575,15 @@ const STYLE = `
   .presence-dot.online { background: var(--online); }
   .channel-info { flex: 1; min-width: 0; }
   .channel-name {
-    font-size: 13px;
-    font-weight: 600;
+    font-size: var(--ha-font-size-m, 14px);
+    font-weight: var(--ha-font-weight-medium, 500);
     color: var(--text);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
   .channel-sub {
-    font-size: 11px;
+    font-size: var(--ha-font-size-s, 12px);
     color: var(--text3);
     white-space: nowrap;
     overflow: hidden;
@@ -661,8 +593,8 @@ const STYLE = `
   .unread-badge {
     background: var(--unread);
     color: #fff;
-    font-size: 10px;
-    font-weight: 700;
+    font-size: var(--ha-font-size-s, 12px);
+    font-weight: var(--ha-font-weight-medium, 500);
     border-radius: 10px;
     padding: 2px 6px;
     min-width: 18px;
@@ -683,14 +615,14 @@ const STYLE = `
     flex-shrink: 0;
   }
   .channel-item:hover .chat-close { display: inline-block; }
-  .channel-item .chat-close:hover { color: var(--error-color, #fca5a5); background: rgba(var(--rgb-error-color, 239,68,68), 0.12); }
+  .channel-item .chat-close:hover { color: var(--error-color); background: color-mix(in srgb, var(--error-color) 12%, transparent); }
   .hidden-footer {
     margin: 8px 12px 4px;
     padding: 6px 8px;
     text-align: center;
     color: var(--text3);
-    font-size: 11px;
-    font-weight: 600;
+    font-size: var(--ha-font-size-s, 12px);
+    font-weight: var(--ha-font-weight-medium, 500);
     border: 1px dashed var(--border);
     border-radius: 6px;
     cursor: pointer;
@@ -701,7 +633,7 @@ const STYLE = `
   .empty-list {
     padding: 24px 14px;
     color: var(--text3);
-    font-size: 12px;
+    font-size: var(--ha-font-size-s, 12px);
     text-align: center;
     line-height: 1.5;
   }
@@ -715,12 +647,14 @@ const STYLE = `
     position: relative;
   }
   .chat-header {
-    padding: 12px 16px;
+    min-height: 56px;
+    padding: 4px 16px;
     border-bottom: 1px solid var(--border);
     background: var(--bg2);
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 10px;
+    gap: 0 10px;
   }
   .chat-header-icon {
     width: 32px; height: 32px;
@@ -728,131 +662,55 @@ const STYLE = `
     display: flex;
     align-items: center;
     justify-content: center;
-    font-size: 13px;
-    font-weight: 700;
+    font-size: var(--ha-font-size-m, 14px);
+    font-weight: var(--ha-font-weight-medium, 500);
     color: #fff;
     flex-shrink: 0;
   }
   .chat-header-info {
     display: flex;
     flex-direction: column;
-    gap: 2px;
+    flex: 1;
     min-width: 0;
   }
   .chat-header-name {
     font-size: 15px;
-    font-weight: 700;
+    font-weight: var(--ha-font-weight-medium, 500);
     color: var(--text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   /* ── Scope picker row (channel header) ── */
-  .scope-row {
-    display: flex;
-    align-items: center;
-    gap: 3px;
-  }
-  .scope-select {
-    font-size: 10px;
-    color: var(--text3);
-    background: transparent;
-    border: none;
-    border-radius: 4px;
-    padding: 1px 3px;
-    cursor: pointer;
-    max-width: 130px;
-    outline: none;
-    font-family: inherit;
-  }
-  .scope-select:hover, .scope-select:focus {
-    background: var(--bg3, rgba(255,255,255,0.08));
-    color: var(--text2);
-  }
-  .scope-add-btn {
-    background: none;
-    border: none;
-    padding: 0 4px;
-    cursor: pointer;
-    font-size: 14px;
-    line-height: 1;
-    color: var(--text3);
-    border-radius: 4px;
-  }
-  .scope-add-btn:hover { color: var(--accent); }
-  .scope-new-input {
-    font-size: 10px;
-    padding: 2px 6px;
-    border-radius: 4px;
-    border: 1px solid var(--border);
-    background: var(--bg3, var(--bg));
-    color: var(--text);
-    width: 88px;
-    outline: none;
-    font-family: inherit;
-  }
-  .scope-new-confirm {
-    background: none;
-    border: none;
-    padding: 0 4px;
-    cursor: pointer;
-    font-size: 11px;
-    color: var(--accent);
-    border-radius: 4px;
-    line-height: 1;
-  }
   /* Sidebar channel scope badge */
   .scope-badge {
     display: inline-block;
     margin-left: 5px;
-    font-size: 9px;
+    font-size: var(--ha-font-size-s, 12px);
     padding: 0 4px;
     border-radius: 6px;
-    background: rgba(var(--rgb-primary-color, 56,189,248), 0.15);
+    background: color-mix(in srgb, var(--primary-color) 15%, transparent);
     color: var(--accent);
     vertical-align: middle;
-    font-weight: 600;
+    font-weight: var(--ha-font-weight-medium, 500);
     white-space: nowrap;
   }
   /* Scope chip in message meta footer */
   .meta-scope {
-    font-size: 10px;
+    font-size: var(--ha-font-size-s, 12px);
     padding: 1px 5px;
     border-radius: 6px;
-    background: rgba(var(--rgb-primary-color, 56,189,248), 0.12);
+    background: color-mix(in srgb, var(--primary-color) 12%, transparent);
     color: var(--accent);
     white-space: nowrap;
-    font-weight: 600;
+    font-weight: var(--ha-font-weight-medium, 500);
   }
   .chat-header-sub {
-    font-size: 12px;
+    font-size: var(--ha-font-size-s, 12px);
     color: var(--text3);
-    margin-left: auto;
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
-
-  /* Hops-toggle pill button in the chat header */
-  .hops-toggle {
-    background: rgba(var(--rgb-secondary-text-color, 148,163,184), 0.10);
-    border: 1px solid rgba(var(--rgb-secondary-text-color, 148,163,184), 0.20);
-    border-radius: 10px;
-    color: var(--text3);
-    cursor: pointer;
-    display: inline-flex;
-    align-items: center;
-    padding: 2px 6px;
-    gap: 3px;
-    font-size: 10px;
-    transition: background 0.15s, color 0.15s, border-color 0.15s;
-    flex-shrink: 0;
-  }
-  .hops-toggle:hover {
-    background: rgba(var(--rgb-secondary-text-color, 148,163,184), 0.20);
-    color: var(--text2);
-  }
-  .hops-toggle.on {
-    background: rgba(var(--rgb-primary-color, 56,189,248), 0.15);
-    border-color: rgba(var(--rgb-primary-color, 56,189,248), 0.35);
-    color: var(--accent);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   /* Hide the meta footer when the toggle is off */
@@ -877,7 +735,7 @@ const STYLE = `
     border-radius: 50%;
     border: none;
     background: var(--primary-color);
-    color: var(--text-primary-color, #fff);
+    color: var(--text-primary-color);
     cursor: pointer;
     display: flex;
     align-items: center;
@@ -892,8 +750,8 @@ const STYLE = `
 
   .msg-group { margin-bottom: 6px; }
   .msg-sender {
-    font-size: 12px;
-    font-weight: 700;
+    font-size: var(--ha-font-size-s, 12px);
+    font-weight: var(--ha-font-weight-medium, 500);
     margin-bottom: 3px;
     padding-left: 2px;
   }
@@ -911,7 +769,7 @@ const STYLE = `
     border-radius: var(--bubble-radius);
     border-bottom-left-radius: 4px;
     padding: 7px 11px;
-    font-size: 13.5px;
+    font-size: var(--ha-font-size-m, 14px);
     color: var(--text);
     max-width: 75%;
     line-height: 1.45;
@@ -926,7 +784,7 @@ const STYLE = `
   :host(.hide-hops) .msg-row.own .msg-bubble[data-ack="confirmed"]::after {
     content: "✓";
     display: block;
-    font-size: 9px;
+    font-size: var(--ha-font-size-s, 12px);
     color: var(--accent);
     text-align: right;
     margin-top: 2px;
@@ -935,13 +793,13 @@ const STYLE = `
   }
   .msg-row.own .msg-bubble {
     background: var(--own-bg);
-    border-color: rgba(var(--rgb-primary-color, 56,189,248), 0.4);
+    border-color: color-mix(in srgb, var(--primary-color) 40%, transparent);
     color: var(--own-text);
     border-bottom-left-radius: var(--bubble-radius);
     border-bottom-right-radius: 4px;
   }
   .msg-time {
-    font-size: 10px;
+    font-size: var(--ha-font-size-s, 12px);
     color: var(--text3);
     padding: 0 3px;
     flex-shrink: 0;
@@ -964,50 +822,50 @@ const STYLE = `
     padding: 0;
   }
   .reply-action:hover { color: var(--accent); border-color: var(--accent); }
-  .copy-action:hover  { color: var(--success-color, #4ade80); border-color: var(--success-color, #4ade80); }
+  .copy-action:hover  { color: var(--success-color); border-color: var(--success-color); }
   .msg-row:hover .reply-action,
   .msg-row:hover .copy-action { display: inline-flex; }
 
   /* Channel chip — #channelname references inside message text. */
   .channel-chip {
     display: inline-block;
-    background: rgba(var(--rgb-success-color, 74,222,128), 0.13);
-    color: var(--success-color, #86efac);
+    background: color-mix(in srgb, var(--success-color) 13%, transparent);
+    color: var(--success-color);
     border-radius: 4px;
     padding: 0 4px;
     font-size: 0.9em;
-    font-weight: 600;
+    font-weight: var(--ha-font-weight-medium, 500);
     cursor: pointer;
     line-height: 1.4;
   }
-  .channel-chip:hover { background: rgba(var(--rgb-success-color, 74,222,128), 0.25); }
+  .channel-chip:hover { background: color-mix(in srgb, var(--success-color) 25%, transparent); }
 
   /* MeshCore mention chip — Android companion's @[NAME] syntax. */
   .mention-chip {
     display: inline-block;
-    background: rgba(var(--rgb-primary-color, 56,189,248), 0.18);
+    background: color-mix(in srgb, var(--primary-color) 18%, transparent);
     color: var(--accent);
     border-radius: 4px;
     padding: 0 5px;
-    font-weight: 700;
-    font-size: 12.5px;
+    font-weight: var(--ha-font-weight-medium, 500);
+    font-size: var(--ha-font-size-s, 12px);
     cursor: pointer;
     line-height: 1.4;
   }
-  .mention-chip:hover { background: rgba(var(--rgb-primary-color, 56,189,248), 0.32); }
+  .mention-chip:hover { background: color-mix(in srgb, var(--primary-color) 32%, transparent); }
   .mention-chip.me {
-    background: rgba(var(--rgb-warning-color, 249,115,22), 0.22);
-    color: var(--warning-color, #fdba74);
+    background: color-mix(in srgb, var(--warning-color) 22%, transparent);
+    color: var(--warning-color);
   }
-  .mention-chip.inline { font-weight: 600; }
+  .mention-chip.inline { font-weight: var(--ha-font-weight-medium, 500); }
 
   /* Per-message meta footer (delivery / hop / repeater list) */
   .msg-meta {
     margin-top: 5px;
     padding-top: 4px;
-    border-top: 1px dashed rgba(var(--rgb-secondary-text-color, 148,163,184), 0.18);
+    border-top: 1px dashed color-mix(in srgb, var(--secondary-text-color) 18%, transparent);
     color: var(--text3);
-    font-size: 10.5px;
+    font-size: var(--ha-font-size-s, 12px);
     line-height: 1.35;
     display: flex;
     flex-wrap: wrap;
@@ -1015,7 +873,7 @@ const STYLE = `
     gap: 4px;
   }
   .msg-meta .meta-icon {
-    font-size: 11px;
+    font-size: var(--ha-font-size-s, 12px);
     margin-right: 1px;
   }
   .msg-meta .meta-rps {
@@ -1025,17 +883,17 @@ const STYLE = `
     margin-left: 4px;
   }
   .msg-meta .meta-rp {
-    background: rgba(var(--rgb-secondary-text-color, 148,163,184), 0.14);
+    background: color-mix(in srgb, var(--secondary-text-color) 14%, transparent);
     color: var(--text2);
     border-radius: 8px;
     padding: 1px 6px;
-    font-size: 10px;
+    font-size: var(--ha-font-size-s, 12px);
     white-space: nowrap;
   }
   .msg-meta .meta-ls {
     border-radius: 8px;
     padding: 1px 6px;
-    font-size: 10px;
+    font-size: var(--ha-font-size-s, 12px);
     white-space: nowrap;
     color: inherit;
     text-decoration: none;
@@ -1045,7 +903,7 @@ const STYLE = `
   .msg-meta .meta-ls.seen { border-style: solid; opacity: 1; }
   .msg-meta a.meta-ls:hover { text-decoration: underline; }
   .msg-meta .meta-rp.more {
-    background: rgba(var(--rgb-secondary-text-color, 148,163,184), 0.06);
+    background: color-mix(in srgb, var(--secondary-text-color) 6%, transparent);
     color: var(--text3);
     cursor: default;
     position: relative;
@@ -1071,35 +929,28 @@ const STYLE = `
     display: flex;
   }
   .meta-rp-overflow-item {
-    font-size: 11px;
+    font-size: var(--ha-font-size-s, 12px);
     color: var(--text2);
     padding: 2px 4px;
     border-radius: 4px;
     white-space: nowrap;
   }
   .msg-row.own .msg-meta {
-    color: rgba(var(--rgb-primary-color, 125,211,252), 0.65);
-    border-top-color: rgba(var(--rgb-primary-color, 125,211,252), 0.20);
+    color: color-mix(in srgb, var(--primary-color) 65%, transparent);
+    border-top-color: color-mix(in srgb, var(--primary-color) 20%, transparent);
   }
   .msg-row.own .msg-meta .meta-rp {
-    background: rgba(var(--rgb-primary-color, 125,211,252), 0.16);
+    background: color-mix(in srgb, var(--primary-color) 16%, transparent);
     color: var(--own-text);
   }
 
   /* When a message mentions me, give the bubble a left accent stripe. */
   .msg-row.mentions-me .msg-bubble {
-    border-left: 3px solid #fdba74;
+    border-left: 3px solid var(--warning-color);
   }
   .msg-row.mentions-me.own .msg-bubble {
     border-left: 3px solid var(--own-text);
   }
-
-  /* Briefly highlight a message when its quote is clicked */
-  @keyframes flash {
-    0%, 100% { box-shadow: 0 0 0 0 transparent; }
-    20%      { box-shadow: 0 0 0 3px rgba(56,189,248,0.55); }
-  }
-  .msg-bubble.flash { animation: flash 1.2s ease-out; }
 
   /* Resend button — appears on own unacknowledged messages */
   .resend-btn {
@@ -1109,17 +960,17 @@ const STYLE = `
     margin-top: 5px;
     padding: 2px 8px;
     border-radius: 10px;
-    border: 1px solid var(--warning-color, #f97316);
-    background: rgba(var(--rgb-warning-color, 249,115,22), 0.10);
-    color: var(--warning-color, #f97316);
-    font-size: 10.5px;
-    font-weight: 600;
+    border: 1px solid var(--warning-color);
+    background: color-mix(in srgb, var(--warning-color) 10%, transparent);
+    color: var(--warning-color);
+    font-size: var(--ha-font-size-s, 12px);
+    font-weight: var(--ha-font-weight-medium, 500);
     cursor: pointer;
     font-family: inherit;
     transition: background 0.15s;
   }
   .resend-btn:hover {
-    background: rgba(var(--rgb-warning-color, 249,115,22), 0.22);
+    background: color-mix(in srgb, var(--warning-color) 22%, transparent);
   }
 
   /* Reply composer bar above the input */
@@ -1144,8 +995,8 @@ const STYLE = `
     min-width: 0;
   }
   .reply-bar-icon { color: var(--accent); flex-shrink: 0; }
-  .reply-bar-text { flex: 1; min-width: 0; font-size: 12px; line-height: 1.3; }
-  .reply-bar-text .who { color: var(--accent); font-weight: 700; }
+  .reply-bar-text { flex: 1; min-width: 0; font-size: var(--ha-font-size-s, 12px); line-height: 1.3; }
+  .reply-bar-text .who { color: var(--accent); font-weight: var(--ha-font-weight-medium, 500); }
   .reply-bar-text .what {
     color: var(--text2);
     display: block;
@@ -1153,16 +1004,6 @@ const STYLE = `
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .reply-bar-cancel {
-    background: none;
-    border: none;
-    color: var(--text3);
-    cursor: pointer;
-    font-size: 16px;
-    padding: 0 4px;
-    flex-shrink: 0;
-  }
-  .reply-bar-cancel:hover { color: var(--text); }
 
   .empty-state {
     flex: 1;
@@ -1174,7 +1015,7 @@ const STYLE = `
     gap: 8px;
   }
   .empty-state svg { opacity: 0.3; }
-  .empty-state p { font-size: 13px; }
+  .empty-state p { font-size: var(--ha-font-size-m, 14px); }
 
   /* ── AUTOCOMPLETE POPUP ── */
   .autocomplete-popup {
@@ -1187,7 +1028,7 @@ const STYLE = `
   .autocomplete-item {
     padding: 7px 14px;
     cursor: pointer;
-    font-size: 13px;
+    font-size: var(--ha-font-size-m, 14px);
     color: var(--text);
     display: flex;
     align-items: center;
@@ -1200,7 +1041,7 @@ const STYLE = `
     color: var(--accent);
   }
   .autocomplete-item .ac-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .autocomplete-item .ac-hint { font-size: 10.5px; color: var(--text3); flex-shrink: 0; }
+  .autocomplete-item .ac-hint { font-size: var(--ha-font-size-s, 12px); color: var(--text3); flex-shrink: 0; }
 
   /* ── INPUT ── */
   .input-area {
@@ -1216,11 +1057,11 @@ const STYLE = `
     flex: 0 0 100%;
     margin-bottom: -4px;
     padding: 0 6px;
-    font-size: 11px;
+    font-size: var(--ha-font-size-s, 12px);
     text-align: right;
     color: var(--text3);
   }
-  .byte-counter.over { color: var(--error-color, #e5484d); font-weight: 600; }
+  .byte-counter.over { color: var(--error-color); font-weight: var(--ha-font-weight-medium, 500); }
   .msg-input {
     flex: 1;
     background: var(--bg3);
@@ -1228,7 +1069,7 @@ const STYLE = `
     border-radius: 14px;
     padding: 9px 14px;
     color: var(--text);
-    font-size: 13.5px;
+    font-size: var(--ha-font-size-m, 14px);
     line-height: 1.45;
     outline: none;
     font-family: inherit;
@@ -1240,22 +1081,6 @@ const STYLE = `
   }
   .msg-input::placeholder { color: var(--text3); }
   .msg-input:focus { border-color: var(--accent); }
-  .send-btn {
-    background: var(--accent);
-    border: none;
-    border-radius: 50%;
-    width: 36px; height: 36px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-    flex-shrink: 0;
-    transition: opacity 0.15s, transform 0.1s;
-    color: var(--primary-background-color, #0d0f10);
-  }
-  .send-btn:hover { opacity: 0.88; }
-  .send-btn:active { transform: scale(0.93); }
-  .send-btn:disabled { opacity: 0.35; cursor: not-allowed; }
 
   .status-dot {
     width: 8px; height: 8px;
@@ -1270,7 +1095,7 @@ const STYLE = `
     overflow-y: auto;
     padding: 16px;
     color: var(--text2);
-    font-size: 13px;
+    font-size: var(--ha-font-size-m, 14px);
     line-height: 1.6;
   }
   .node-detail h3 {
@@ -1283,84 +1108,26 @@ const STYLE = `
   .node-detail .kv .v { color: var(--text); word-break: break-all; }
   .node-map-wrap {
     margin-bottom: 14px;
-    border: 1px solid var(--divider-color, rgba(255,255,255,0.08));
+    border: 1px solid var(--divider-color);
     border-radius: 8px;
     overflow: hidden;
-    background: var(--secondary-background-color, rgba(0,0,0,0.2));
+    background: var(--secondary-background-color);
   }
   .node-map-title {
-    font-size: 11px;
+    font-size: var(--ha-font-size-s, 12px);
     color: var(--text3);
     padding: 5px 10px 4px;
-    border-bottom: 1px solid var(--divider-color, rgba(255,255,255,0.06));
-    letter-spacing: 0.04em;
-    text-transform: uppercase;
+    border-bottom: 1px solid var(--divider-color);
   }
-  .node-map-svg { display: block; width: 100%; height: auto; }
   .node-map-container { height: 220px; }
   .node-map-container ha-map { display: block; height: 100%; }
-  .node-map-empty {
-    padding: 14px;
-    color: var(--text3);
-    font-size: 12px;
-    text-align: center;
-    line-height: 1.6;
-  }
-  .node-map-legend {
-    display: flex;
-    gap: 10px;
-    padding: 5px 10px;
-    border-top: 1px solid var(--divider-color, rgba(255,255,255,0.06));
-    font-size: 10px;
-    color: var(--text3);
-    flex-wrap: wrap;
-  }
-  .node-map-legend span { display: flex; align-items: center; gap: 4px; }
-  .node-map-legend i { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
 
   /* ── Settings modal ── */
-  ha-dialog {
-    --mdc-dialog-min-width: min(560px, 92vw);
-    --mdc-dialog-content-padding-top: 0;
-    --mdc-dialog-content-padding-bottom: 0;
-    --mdc-dialog-content-padding-left: 0;
-    --mdc-dialog-content-padding-right: 0;
-    --mdc-dialog-max-height: 90vh;
-  }
-  .modal-tabs {
-    display: flex;
-    position: sticky;
-    top: 0;
-    z-index: 2;
-    background: var(--bg2);
-    border-bottom: 1px solid var(--border);
-    flex-shrink: 0;
-  }
-  .modal-tab {
-    flex: 1;
-    padding: 10px 4px 8px;
-    border: none;
-    border-bottom: 2px solid transparent;
-    background: none;
-    cursor: pointer;
-    font-size: 11px;
-    font-weight: 700;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    color: var(--text2);
-    font-family: inherit;
-    outline: none;
-    transition: color 0.15s, border-color 0.15s;
-  }
-  .modal-tab:hover:not(.active) { color: var(--text); }
-  .modal-tab.active {
-    color: var(--accent);
-    border-bottom-color: var(--accent);
-  }
   .modal-body {
+    flex: 1 0 auto;
     padding: 16px;
     color: var(--text2);
-    font-size: 13px;
+    font-size: var(--ha-font-size-m, 14px);
   }
   .modal-footer {
     display: flex;
@@ -1368,39 +1135,18 @@ const STYLE = `
     justify-content: flex-end;
     gap: 8px;
     padding: 12px 16px;
-    border-top: 1px solid var(--divider-color, rgba(0,0,0,.12));
-    background: var(--card-background-color, var(--primary-background-color, #fff));
+    border-top: 1px solid var(--divider-color);
+    background: var(--card-background-color, var(--primary-background-color));
     position: sticky;
     bottom: 0;
     z-index: 2;
   }
   .modal-footer .spacer { flex: 1; }
-  .modal-btn {
-    padding: 8px 20px;
-    border: none;
-    border-radius: 4px;
-    font-size: 13px;
-    font-weight: 600;
-    font-family: inherit;
-    cursor: pointer;
-    letter-spacing: 0.04em;
-    text-transform: uppercase;
-    transition: opacity 0.15s;
-  }
-  .modal-btn:hover { opacity: 0.85; }
-  .modal-btn.secondary {
-    background: none;
-    color: var(--primary-color);
-  }
-  .modal-btn.primary {
-    background: var(--primary-color);
-    color: var(--text-primary-color, #fff);
-  }
   .saved-pill {
     align-self: center;
-    color: var(--success-color, #4caf50);
-    font-size: 12px;
-    font-weight: 600;
+    color: var(--success-color);
+    font-size: var(--ha-font-size-s, 12px);
+    font-weight: var(--ha-font-weight-medium, 500);
     margin-right: 4px;
     animation: saved-fade 3.6s ease-out forwards;
   }
@@ -1408,60 +1154,17 @@ const STYLE = `
     0%, 70% { opacity: 1; }
     100% { opacity: 0; }
   }
-  .form button {
-    background: var(--accent);
-    color: var(--primary-background-color, #0d0f10);
-    border: none;
-    border-radius: 6px;
-    padding: 7px 14px;
-    font-size: 12px;
-    font-weight: 700;
-    cursor: pointer;
-    font-family: inherit;
-  }
-  .form button.secondary {
-    background: var(--bg2);
-    color: var(--text2);
-    border: 1px solid var(--border);
-  }
-
   .form { display: flex; flex-direction: column; gap: 12px; }
   /* Stretch labels so siblings without a .help line still match the height
      of ones that do, keeping the inputs themselves aligned at the top of
      each cell. align-items:center pushed the inputs down whenever a single
      label in the row had a description below it. */
   .form .row { display: flex; gap: 8px; align-items: stretch; }
-  .form-section-label {
-    font-size: 11px;
-    font-weight: 600;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    color: var(--text3);
-    margin-bottom: -4px;
-  }
   .form-row-actions {
     display: flex;
     align-items: center;
     gap: 10px;
     flex-wrap: wrap;
-  }
-  .settings-action-btn {
-    background: var(--bg3);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 5px 12px;
-    color: var(--text);
-    font-size: 12px;
-    cursor: pointer;
-    white-space: nowrap;
-  }
-  .settings-action-btn:hover {
-    border-color: var(--accent);
-    color: var(--accent);
-  }
-  .settings-action-btn:disabled {
-    opacity: 0.5;
-    cursor: default;
   }
   /* Device tab pane */
   .device-pane { gap: 0; padding: 0; }
@@ -1480,10 +1183,8 @@ const STYLE = `
     gap: 8px;
   }
   .device-section-title {
-    font-size: 11px;
-    font-weight: 700;
-    letter-spacing: 0.07em;
-    text-transform: uppercase;
+    font-size: var(--ha-font-size-s, 12px);
+    font-weight: var(--ha-font-weight-medium, 500);
     color: var(--accent);
   }
   .device-info-grid {
@@ -1494,7 +1195,7 @@ const STYLE = `
   .device-info-grid .kv {
     display: flex;
     gap: 8px;
-    font-size: 12px;
+    font-size: var(--ha-font-size-s, 12px);
   }
   .device-info-grid .k {
     color: var(--text3);
@@ -1506,123 +1207,48 @@ const STYLE = `
     word-break: break-all;
   }
   .device-pubkey {
-    font-family: ui-monospace, 'Cascadia Code', 'Fira Mono', monospace;
-    font-size: 11px;
+    font-family: var(--ha-font-family-code, monospace);
+    font-size: var(--ha-font-size-s, 12px);
     cursor: pointer;
   }
   .device-loading {
-    font-size: 12px;
+    font-size: var(--ha-font-size-s, 12px);
     color: var(--text3);
     padding: 4px 0 8px;
   }
-  .form .help, .dvc-field .help { color: var(--text3); font-size: 11px; margin-top: 4px; line-height: 1.4; }
+  .form .help, .dvc-field .help { color: var(--text3); font-size: var(--ha-font-size-s, 12px); margin-top: 4px; line-height: 1.4; }
   .form hr { border: none; border-top: 1px solid var(--border); margin: 4px 0; }
-  /* Form field labels */
-  .form label {
-    display: flex; flex-direction: column; gap: 4px; flex: 1;
-    font-size: 12px; font-weight: 600; color: var(--text2);
-  }
-  /* Native inputs styled to match HA's filled text field look */
-  .form input[type="text"],
-  .form input[type="number"],
-  .form select {
-    background: var(--input-fill-color, var(--secondary-background-color, rgba(0,0,0,.06)));
-    border: none;
-    border-bottom: 1px solid var(--divider-color, rgba(var(--rgb-primary-text-color,0,0,0),.12));
-    border-radius: var(--mdc-shape-small, 4px) var(--mdc-shape-small, 4px) 0 0;
-    color: var(--primary-text-color);
-    font-size: var(--mdc-typography-subtitle1-font-size, .875rem);
-    font-family: inherit;
-    padding: 8px 12px;
-    outline: none;
-    width: 100%;
-    box-sizing: border-box;
-    transition: border-bottom-color 0.15s;
-  }
-  .form input:focus,
-  .form select:focus {
-    border-bottom: 2px solid var(--primary-color);
-  }
-  .form label.check {
-    flex-direction: row;
-    align-items: center;
-    gap: 10px;
-    padding: 6px 0;
-    font-size: 13px;
-    font-weight: 500;
-    color: var(--text);
-    cursor: pointer;
-  }
-  .form label.check input {
-    width: 18px;
-    height: 18px;
-    flex-shrink: 0;
-    accent-color: var(--accent);
-    cursor: pointer;
-  }
   .form a { color: var(--accent); }
-  .form input, .form select { min-width: 0; max-width: 100%; }
   /* Narrow layout: one field per line, so labels and help text of different
      lengths can no longer push the inputs of a row out of alignment. */
   :host(.narrow) .form .row { flex-direction: column; gap: 12px; }
   :host(.narrow) .modal-body { padding: 14px 12px; }
-  :host(.narrow) .modal-tab { letter-spacing: 0.02em; padding: 10px 2px 8px; }
   .dvc-field { margin-bottom: 8px; }
-  .dvc-row { display: flex; align-items: flex-end; gap: 8px; }
-  .dvc-row label, .radio-group label {
-    display: flex; flex-direction: column; gap: 4px;
-    font-size: 12px; font-weight: 600; color: var(--secondary-text-color);
-  }
-  .dvc-row label { flex: 1; }
-  .dvc-row input, .dvc-row select { flex: 1; min-width: 0; }
-  .radio-group { display: flex; gap: 8px; flex-wrap: wrap; align-items: flex-end; }
+  .radio-group + .help { margin-bottom: 8px; }
 
   /* Stale-channel pill + orphan cleanup section in the modal */
   .list-editor .item.stale {
-    border-color: rgba(249,115,22,0.5);
-    background: rgba(249,115,22,0.08);
+    border-color: color-mix(in srgb, var(--warning-color) 50%, transparent);
+    background: color-mix(in srgb, var(--warning-color) 8%, transparent);
   }
   .list-editor .item.invalid {
-    border-color: rgba(239,68,68,0.55);
-    background: rgba(239,68,68,0.06);
-  }
-  /* Reserve space for the stale pill so it never pushes the × button out
-     of the row's last grid column. */
-  .list-editor .item { grid-template-columns: 80px 1fr auto 32px; }
-  .list-editor .item.contact { grid-template-columns: 160px 1fr auto 32px; }
-  .list-editor .item input {
-    background: var(--bg2);
-    border: 1px solid var(--border);
-    border-radius: 4px;
-    padding: 6px 8px;
-    color: var(--text);
-    font-size: 12px;
-    outline: none;
-    font-family: inherit;
-    width: 100%;
-  }
-  .list-editor .item input:focus { border-color: var(--accent); }
-  .list-editor .item input.field-invalid {
-    border-color: rgba(239,68,68,0.65);
-    background: rgba(239,68,68,0.06);
+    border-color: color-mix(in srgb, var(--error-color) 55%, transparent);
+    background: color-mix(in srgb, var(--error-color) 6%, transparent);
   }
   .stale-pill {
-    background: rgba(249,115,22,0.22);
-    color: #fdba74;
-    font-size: 10px;
-    font-weight: 700;
+    background: color-mix(in srgb, var(--warning-color) 22%, transparent);
+    color: var(--warning-color);
+    font-size: var(--ha-font-size-s, 12px);
+    font-weight: var(--ha-font-weight-medium, 500);
     border-radius: 10px;
     padding: 1px 7px;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
     align-self: center;
   }
   .orphan-section { display: flex; flex-direction: column; gap: 8px; }
   .orphan-title {
-    font-size: 12px;
-    font-weight: 700;
+    font-size: var(--ha-font-size-s, 12px);
+    font-weight: var(--ha-font-weight-medium, 500);
     color: var(--text);
-    letter-spacing: 0.02em;
   }
   .orphan-list { display: flex; flex-direction: column; gap: 6px; }
   .orphan-row {
@@ -1630,43 +1256,19 @@ const STYLE = `
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    background: var(--bg3);
     border: 1px solid var(--border);
     border-radius: 6px;
     padding: 8px 10px;
   }
-  .orphan-name { color: var(--text); font-weight: 600; font-size: 13px; }
+  .orphan-name { color: var(--text); font-weight: var(--ha-font-weight-medium, 500); font-size: var(--ha-font-size-m, 14px); }
   .orphan-meta {
     display: block;
     color: var(--text3);
-    font-size: 11px;
+    font-size: var(--ha-font-size-s, 12px);
     margin-top: 1px;
     word-break: break-all;
   }
   .orphan-actions { display: flex; gap: 6px; flex-shrink: 0; }
-  .orphan-actions button {
-    background: var(--bg2);
-    color: var(--text2);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 5px 10px;
-    font-size: 11px;
-    font-weight: 700;
-    cursor: pointer;
-    font-family: inherit;
-  }
-  .orphan-actions button:hover { color: var(--text); border-color: var(--accent); }
-  .orphan-actions button.danger {
-    background: rgba(239,68,68,0.10);
-    color: #fca5a5;
-    border-color: rgba(239,68,68,0.4);
-  }
-  .orphan-actions button.danger:hover {
-    background: rgba(239,68,68,0.25);
-    color: #fff;
-    border-color: #ef4444;
-  }
-  .orphan-actions button:disabled { opacity: 0.5; cursor: not-allowed; }
 
   /* Contacts tab — device-side add/remove rows */
   .contact-section {
@@ -1676,24 +1278,18 @@ const STYLE = `
   .contact-section .section-head {
     display: flex; justify-content: space-between; align-items: center;
     color: var(--text2);
-    font-size: 12px; font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
+    font-size: var(--ha-font-size-s, 12px); font-weight: var(--ha-font-weight-medium, 500);
     padding: 0 2px;
   }
-  .contact-section .section-head .help { text-transform: none; letter-spacing: 0; font-weight: 500; }
-  .link-btn {
-    background: none; border: none;
-    color: var(--text3);
-    font-family: inherit; font-size: 11px; font-weight: 700;
-    cursor: pointer; padding: 0 4px;
+  .contact-section .section-head .help { text-transform: none; font-weight: 500; }
+  .contact-list {
+    display: flex; flex-direction: column; gap: 5px;
+    max-height: 420px; overflow-y: auto; scrollbar-width: thin;
   }
-  .link-btn:hover { color: var(--accent); }
-  .link-btn:disabled { opacity: 0.6; cursor: not-allowed; }
-  .contact-list { display: flex; flex-direction: column; gap: 5px; }
+  .contact-list > * { flex-shrink: 0; }
+  .contact-list-end { height: 1px; }
   .contact-row {
     display: flex; align-items: center; gap: 10px;
-    background: var(--bg3);
     border: 1px solid var(--border);
     border-radius: 6px;
     padding: 7px 10px;
@@ -1702,136 +1298,66 @@ const STYLE = `
     width: 30px; height: 30px;
     border-radius: 50%;
     display: flex; align-items: center; justify-content: center;
-    font-size: 12px; font-weight: 700;
+    font-size: var(--ha-font-size-s, 12px); font-weight: var(--ha-font-weight-medium, 500);
     flex-shrink: 0;
   }
   .contact-info { flex: 1; min-width: 0; }
   .contact-name {
-    color: var(--text); font-size: 13px; font-weight: 600;
+    color: var(--text); font-size: var(--ha-font-size-m, 14px); font-weight: var(--ha-font-weight-medium, 500);
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
   .contact-meta {
-    color: var(--text3); font-size: 11px;
+    color: var(--text3); font-size: var(--ha-font-size-s, 12px);
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
   .contact-meta code {
     color: var(--text2);
-    font-family: ui-monospace, monospace;
-    font-size: 10.5px;
+    font-family: var(--ha-font-family-code, monospace);
+    font-size: var(--ha-font-size-s, 12px);
   }
-  .contact-action {
-    background: var(--bg2);
-    color: var(--text2);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 5px 12px;
-    font-size: 11px; font-weight: 700;
-    cursor: pointer;
-    font-family: inherit;
-    flex-shrink: 0;
-  }
-  .contact-action:hover { color: var(--text); border-color: var(--accent); }
-  .contact-action:disabled { opacity: 0.55; cursor: not-allowed; }
-  .contact-action.accent {
-    background: var(--accent-bg);
-    color: var(--accent);
-    border-color: rgba(56,189,248,0.4);
-  }
-  .contact-action.accent:hover {
-    background: rgba(56,189,248,0.25);
-  }
-  .contact-action.danger {
-    background: rgba(239,68,68,0.10);
-    color: #fca5a5;
-    border-color: rgba(239,68,68,0.35);
-  }
-  .contact-action.danger:hover {
-    background: rgba(239,68,68,0.25);
-    color: #fff;
-    border-color: #ef4444;
-  }
-
-  /* Apply-to-device status banner */
-  .apply-banner {
-    border-radius: 6px;
-    padding: 8px 10px;
-    font-size: 12px;
-    line-height: 1.4;
-    margin-bottom: 10px;
-    border: 1px solid var(--border);
-  }
-  .apply-banner.ok {
-    background: rgba(74, 222, 128, 0.10);
-    border-color: rgba(74, 222, 128, 0.5);
-    color: #86efac;
-  }
-  .apply-banner.warn {
-    background: rgba(249, 115, 22, 0.10);
-    border-color: rgba(249, 115, 22, 0.5);
-    color: #fdba74;
-  }
-  .apply-banner.err {
-    background: rgba(239, 68, 68, 0.10);
-    border-color: rgba(239, 68, 68, 0.5);
-    color: #fca5a5;
-  }
-  .apply-banner ul { margin: 4px 0 0 16px; padding: 0; }
-  .apply-banner li { font-size: 11px; }
 
   /* List editors (channels, contacts) inside settings modal */
   .list-editor { display: flex; flex-direction: column; gap: 6px; }
   .list-editor .item {
-    display: grid;
-    grid-template-columns: 80px 1fr auto 32px;
-    gap: 6px;
+    display: flex;
     align-items: center;
-    background: var(--bg3);
+    gap: 8px;
     border: 1px solid var(--border);
     border-radius: 6px;
     padding: 6px;
   }
-  .list-editor .item.contact {
-    grid-template-columns: 160px 1fr auto 32px;
-  }
-  .list-editor .remove {
-    background: none;
-    border: none;
-    color: var(--text3);
-    cursor: pointer;
-    font-size: 16px;
-  }
-  .list-editor .remove:hover { color: #ef4444; }
-  .list-editor .add-item {
-    background: var(--bg3);
-    border: 1px dashed var(--border);
-    color: var(--text2);
-    border-radius: 6px;
-    padding: 8px;
-    font-size: 12px;
-    font-weight: 600;
-    cursor: pointer;
-    font-family: inherit;
-  }
-  .list-editor .add-item:hover { color: var(--accent); border-color: var(--accent); }
   .list-editor .empty {
-    color: var(--text3); font-size: 12px; text-align: center; padding: 8px;
+    color: var(--text3); font-size: var(--ha-font-size-s, 12px); text-align: center; padding: 8px;
   }
 
-  /* Visual editor (Lovelace getConfigElement) shares form styles. */
+  .channel-key { user-select: all; word-break: break-all; }
 
-  /* Mobile back button — only visible on small screens. */
-  .mobile-back {
-    display: none;
-    background: none;
-    border: none;
-    color: var(--text2);
-    font-size: 22px;
-    line-height: 1;
-    padding: 0 6px 0 0;
-    cursor: pointer;
+  .link-banner {
+    padding: 7px 12px;
+    font-size: var(--ha-font-size-s, 12px);
+    font-weight: var(--ha-font-weight-medium, 500);
+    text-align: center;
+    color: var(--text);
+    background: color-mix(in srgb, var(--error-color) 18%, transparent);
+    border-bottom: 1px solid color-mix(in srgb, var(--error-color) 50%, transparent);
     flex-shrink: 0;
   }
-  .mobile-back:hover { color: var(--accent); }
+  .link-banner[hidden] { display: none; }
+
+  .trace { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; margin-top: 10px; }
+  .trace .help { color: var(--text3); font-size: var(--ha-font-size-s, 12px); }
+  .trace-error { color: var(--error-color); font-size: var(--ha-font-size-s, 12px); }
+  .trace-hops { list-style-position: inside; padding: 0; margin: 0; width: 100%; max-width: 420px; }
+  .trace-hops li { padding: 4px 0; border-bottom: 1px solid var(--border); font-size: var(--ha-font-size-s, 12px); color: var(--text); }
+  .trace-snr { float: right; color: var(--text2); }
+
+  .contact-cleanup {
+    display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
+    padding: 6px 0; font-size: var(--ha-font-size-s, 12px); color: var(--text2);
+  }
+
+  /* Mobile back button — only visible on small screens. */
+  .mobile-back { display: none; }
 
   /* Master / detail layout on phones — show ONE panel at a time so the
      sidebar gets full width (search, filter chips, channel previews are
@@ -1865,10 +1391,6 @@ const STYLE = `
   :host(.narrow) .mobile-back { display: inline-block; }
   :host(.narrow) .chat-header { padding-left: 12px; }
 
-  :host(.narrow) .add-form-row { flex-wrap: wrap; }
-  :host(.narrow) .filter-tabs { padding: 6px 10px; }
-  :host(.narrow) .pane-tab { font-size: 11px; padding: 8px 0; }
-
 
   /* ── Sidebar panel (meshcore-panel) ───────────────────────────── */
   :host(.panel) { height: 100vh; height: 100dvh; }
@@ -1886,7 +1408,7 @@ const STYLE = `
     padding: var(--safe-area-inset-top, 0px) var(--safe-area-inset-right, 0px) 0
       var(--safe-area-inset-left, 0px);
     background: var(--app-header-background-color, var(--primary-color));
-    color: var(--app-header-text-color, var(--text-primary-color, #fff));
+    color: var(--app-header-text-color, var(--text-primary-color));
     border-bottom: var(--app-header-border-bottom, none);
   }
   .app-nav {
@@ -1895,20 +1417,6 @@ const STYLE = `
     height: var(--header-height, 56px);
     padding-left: 4px;
   }
-  .app-icon-btn {
-    width: 48px;
-    height: 48px;
-    border: none;
-    border-radius: 50%;
-    background: none;
-    color: inherit;
-    cursor: pointer;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-  }
-  .app-icon-btn:hover { background: rgba(127, 127, 127, 0.18); }
-  .app-icon-btn[hidden] { display: none; }
   .app-back { display: none; }
   .app-title {
     flex: 1 1 auto;
@@ -1930,7 +1438,7 @@ const STYLE = `
     color: inherit;
     opacity: 0.7;
     text-decoration: none;
-    font-size: 14px;
+    font-size: var(--ha-font-size-m, 14px);
     font-weight: 500;
     white-space: nowrap;
     border-bottom: 2px solid transparent;
@@ -1938,10 +1446,6 @@ const STYLE = `
   }
   .app-tab:hover { opacity: 1; }
   .app-tab.active { opacity: 1; border-bottom-color: currentColor; }
-  .app-tab .top-tab-badge {
-    background: var(--app-header-text-color, var(--text-primary-color, #fff));
-    color: var(--app-header-background-color, var(--primary-color));
-  }
   :host(.panel.narrow) .app-tabs { flex: 1 0 100%; }
   :host(.panel.narrow) .app-tab { flex: 1; justify-content: center; padding: 0 4px; }
   /* The detail pane slides over the list only, so the app bar stays visible
@@ -1954,162 +1458,6 @@ const STYLE = `
   :host(.panel.narrow.subpage) .app-tabs,
   :host(.panel.narrow.subpage) .mobile-back { display: none; }
 
-  /* ── Console pane ─────────────────────────────────────────────── */
-  .console-log {
-    flex: 1;
-    overflow-y: auto;
-    padding: 10px 14px;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    font-family: ui-monospace, 'Cascadia Code', 'Fira Mono', monospace;
-    font-size: 12px;
-    scrollbar-width: thin;
-    scrollbar-color: var(--border) transparent;
-  }
-  .console-empty {
-    color: var(--text3);
-    font-size: 12px;
-    text-align: center;
-    margin: auto;
-    padding: 24px;
-    line-height: 1.8;
-  }
-  .console-entry {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    padding: 6px 10px;
-    border-radius: 7px;
-    background: var(--bg2);
-    border: 1px solid var(--border);
-    word-break: break-all;
-  }
-  .console-entry.ok  { border-color: rgba(74,222,128,0.22); }
-  .console-entry.err { border-color: rgba(239,68,68,0.30); }
-  .console-entry-row {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-  }
-  .console-copy-btn {
-    margin-left: auto;
-    background: none;
-    border: none;
-    padding: 2px 4px;
-    color: var(--text3);
-    cursor: pointer;
-    border-radius: 4px;
-    line-height: 1;
-    opacity: 0;
-    transition: opacity 0.15s, color 0.15s;
-  }
-  .console-entry:hover .console-copy-btn { opacity: 1; }
-  .console-copy-btn:hover { color: var(--success-color, #4ade80); }
-  .console-prompt { color: var(--accent); flex-shrink: 0; }
-  .console-cmd    { color: var(--text); flex: 1; }
-  .console-ts     { color: var(--text3); font-size: 10px; flex-shrink: 0; }
-  .console-badge {
-    font-size: 10px;
-    flex-shrink: 0;
-    padding: 1px 5px;
-    border-radius: 4px;
-    font-weight: 600;
-    letter-spacing: 0.03em;
-  }
-  .console-badge.pending { color: var(--text3); }
-  .console-badge.ok      { color: var(--success-color, #4ade80); }
-  .console-badge.err     { color: var(--error-color, #ef4444); }
-  .console-output {
-    color: var(--text2);
-    font-size: 11px;
-    padding: 2px 0 2px 16px;
-    white-space: pre-wrap;
-    word-break: break-word;
-  }
-  .console-error-text {
-    color: var(--error-color, #fca5a5);
-    font-size: 11px;
-    padding-left: 16px;
-  }
-  .console-input-wrap {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    padding: 10px 14px;
-    border-top: 1px solid var(--border);
-    background: var(--bg2);
-  }
-  .console-prompt-label {
-    color: var(--accent);
-    font-family: ui-monospace, 'Cascadia Code', 'Fira Mono', monospace;
-    font-size: 13px;
-    flex-shrink: 0;
-    user-select: none;
-  }
-  .console-input {
-    flex: 1;
-    background: var(--bg3, var(--bg));
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 7px 10px;
-    color: var(--text);
-    font-family: ui-monospace, 'Cascadia Code', 'Fira Mono', monospace;
-    font-size: 12px;
-    outline: none;
-    caret-color: var(--accent);
-    transition: border-color 0.15s;
-  }
-  .console-input:focus { border-color: var(--accent); }
-  .console-send-btn {
-    padding: 7px 13px;
-    border-radius: 6px;
-    border: none;
-    background: var(--accent);
-    color: #fff;
-    font-size: 12px;
-    font-weight: 600;
-    cursor: pointer;
-    flex-shrink: 0;
-    transition: opacity 0.15s;
-  }
-  .console-send-btn:hover:not(:disabled) { opacity: 0.85; }
-  .console-send-btn:disabled { opacity: 0.45; cursor: not-allowed; }
-
-  /* ── Console commands sidebar ── */
-  .cmd-list {
-    padding: 4px 0 8px;
-    overflow-y: auto;
-    flex: 1;
-  }
-  .cmd-list-title {
-    font-size: 10px;
-    font-weight: 600;
-    color: var(--text3);
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
-    padding: 8px 14px 4px;
-  }
-  .cmd-item {
-    padding: 5px 14px;
-    cursor: pointer;
-    border-radius: 6px;
-    margin: 1px 6px;
-    transition: background 0.12s;
-  }
-  .cmd-item:hover { background: var(--bg3, rgba(255,255,255,0.07)); }
-  .cmd-sig {
-    font-family: ui-monospace, 'Cascadia Code', 'Fira Mono', monospace;
-    font-size: 11px;
-    color: var(--accent);
-    word-break: break-all;
-  }
-  .cmd-desc {
-    font-size: 10px;
-    color: var(--text3);
-    margin-top: 1px;
-  }
-
   /* ── Full-width console input at card bottom ── */
   .card[data-pane="console"] > .input-area {
     flex-shrink: 0;
@@ -2120,6 +1468,42 @@ const STYLE = `
     border-top: none;
     width: 100%;
   }
+
+  /* ── Layout around Home Assistant's own elements ── */
+  .top-tabs { background: var(--bg2); }
+  .settings-tabs { position: sticky; top: 0; z-index: 2; background: var(--bg2); }
+  .add-form-row { display: flex; gap: 8px; }
+  .add-form-row > ha-selector { flex: 1; }
+  .add-form-row > .idx { flex: 0 0 96px; }
+  .add-form-row.end { justify-content: flex-end; }
+  .advert-popover .desc { color: var(--text2); font-size: var(--ha-font-size-s, 12px); }
+  .advert-btn.broadcasting { animation: pulse 1.2s ease-in-out infinite; }
+  .scope-row { order: 1; flex: 1 0 100%; display: flex; align-items: center; padding: 4px 0 8px; }
+  .scope-row > ha-selector { flex: 0 1 320px; }
+  .hops-toggle.on, .send-btn { color: var(--primary-color); }
+  /* 48px button beside a 38px one-line message box */
+  .input-area > .send-btn { margin: -5px -8px -5px 0; }
+  .send-btn[disabled] { color: var(--disabled-text-color); }
+  #link-banner { flex-shrink: 0; }
+
+  .form h3, .device-section-title, .section-head > span:first-child {
+    color: var(--primary-text-color);
+    font-size: var(--ha-font-size-l, 16px);
+    font-weight: var(--ha-font-weight-medium, 500);
+  }
+  .form .row > ha-selector { flex: 1; }
+  .dvc-row, .radio-group { display: flex; align-items: center; gap: 8px; }
+  .dvc-row > ha-selector { flex: 1; }
+  .radio-group { flex-wrap: wrap; }
+  .radio-group > ha-selector { flex: 1 1 130px; }
+  .auto-add { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 0 24px; }
+  .list-editor .item > ha-selector { flex: 1; }
+  .list-editor .item > [name="idx"] { flex: 0 0 96px; }
+  .list-editor .add-item { align-self: flex-start; }
+  .contact-cleanup > ha-selector { flex: 0 1 280px; }
+  :host(.narrow) .list-editor .item.channel { flex-wrap: wrap; }
+  :host(.narrow) .list-editor .item.channel > [name="key"] { flex: 1 0 60%; order: 1; }
+  :host(.narrow) .mobile-back { display: inline-block; }
 `;
 
 class MeshcoreChatCard extends HTMLElement {
@@ -2142,15 +1526,15 @@ class MeshcoreChatCard extends HTMLElement {
     this._filter = "all"; // chats sub-filter
     this._nodeFilter = "all"; // nodes sub-filter: "all" | "clients" | "repeaters"
     this._search = "";
-    this._unsubscribe = null;
     this._connReadyHandler = null;
     this._sending = false;
     this._tickInterval = null;
     this._showAddChannel = false;
     this._pendingScrollToBottom = true; // scroll to bottom on very first render
     this._autocomplete = null; // { trigger, items, idx, replaceStart, replaceEnd }
+    this._pruneDays = { device: 30, discovered: 30 };
     this._historyLoaded = new Set(); // keys we've fetched logbook history for
-    this._discoveryDone = false;
+    this._historyFrom = new Map(); // key → time to fetch from, if not the full history
     this._discoveredChannels = []; // [{idx, name}]
     this._discoveredContacts = []; // [{pubkey_prefix, name}]
     this._discoveredNodes = []; // [{pubkey_prefix, name, type, online, ...}]
@@ -2182,12 +1566,26 @@ class MeshcoreChatCard extends HTMLElement {
       radioSf: null,
       radioCr: null,
       txPower: null,
+      maxTxPower: null,
+      repeat: null,
+      rxDelay: null, // thousandths
+      airtimeFactor: null, // thousandths
       rxGain: null,
+      femRxGain: null,
+      cad: null,
       // location
       lat: null,
       lon: null,
+      advertLocPolicy: null,
       // mesh
       pathHashMode: null,
+      multiAcks: null,
+      telemetryBase: null,
+      telemetryLoc: null,
+      telemetryEnv: null,
+      autoAdd: null, // bit mask
+      autoAddHops: null,
+      customVars: null,
     };
 
     this._hiddenChats = new Set(this._settings.hidden_chats || []);
@@ -2223,6 +1621,12 @@ class MeshcoreChatCard extends HTMLElement {
     // device prefix when not set in config). Used to drop other companions'
     // events and to target service calls.
     this._resolvedEntryId = null;
+    // Link between Home Assistant and the companion, from the Node Status
+    // sensor and the connected / disconnected events.
+    this._linkDown = false;
+    this._lastNodeStatus = null;
+    // Trace results per node: { [pubkey_prefix]: {busy} | {trace} | {error} }
+    this._traces = {};
   }
 
   setConfig(config) {
@@ -2441,6 +1845,7 @@ class MeshcoreChatCard extends HTMLElement {
     const first = !this._hass;
     this._hass = hass;
     this._discoverFromHass();
+    this._updateLinkFromSensor();
     if (first) {
       this._consoleLogs = this._loadConsoleHistory();
       this._consoleSeq = this._consoleLogs.length;
@@ -2462,6 +1867,9 @@ class MeshcoreChatCard extends HTMLElement {
   }
 
   connectedCallback() {
+    loadNative().then((redraw) => {
+      if (redraw && this._hass) this._render();
+    });
     // Re-render the message list when the tab becomes visible again. Renders are
     // skipped while hidden (see _renderMessages) to avoid the scroll jumping to
     // the top, so we flush the deferred render once the layout is reliable.
@@ -2485,9 +1893,26 @@ class MeshcoreChatCard extends HTMLElement {
       });
     }
     this._resizeObserver?.observe(this);
+    // Back after disconnectedCallback(): HA keeps views and puts them back.
+    if (this._hass && !this._connReadyHandler) {
+      this._subscribe();
+      this._tickInterval ??= setInterval(() => this._renderMessages(), 30000);
+      this._loadMissedHistory();
+    }
+  }
+
+  // Fetches what arrived while the card was off the page.
+  _loadMissedHistory() {
+    const since = this._detachedAt;
+    if (!since || Date.now() - since < 2000) return;
+    for (const key of this._historyLoaded) this._historyFrom.set(key, since);
+    this._historyLoaded.clear();
+    this._loadHistoryForActive();
+    this._backfillHistory();
   }
 
   disconnectedCallback() {
+    this._detachedAt = Date.now();
     this._resizeObserver?.disconnect();
     if (this._visibilityHandler) {
       document.removeEventListener("visibilitychange", this._visibilityHandler);
@@ -2507,7 +1932,6 @@ class MeshcoreChatCard extends HTMLElement {
       }
       this._unsubscribers = [];
     }
-    this._unsubscribe = null;
     if (this._tickInterval) {
       clearInterval(this._tickInterval);
       this._tickInterval = null;
@@ -2530,6 +1954,26 @@ class MeshcoreChatCard extends HTMLElement {
   }
 
   // ── Discovery from hass.states ─────────────────────────────────────
+  // Entity label without the companion's device name, which Home Assistant puts
+  // in front of it: "MeshCore Me (b8f68f) Alice Messages" → "Alice Messages".
+  _stripDeviceName(label, entityId) {
+    const text = String(label || "").trim();
+    const deviceId = this._hass?.entities?.[entityId]?.device_id;
+    const device = this._hass?.devices?.[deviceId];
+    for (const name of [device?.name_by_user, device?.name])
+      if (name && text.startsWith(name)) return text.slice(name.length).trim();
+    return text
+      .replace(new RegExp(`^MeshCore .*?\\(${this._devicePrefix}\\)\\s*`), "")
+      .trim();
+  }
+
+  // Channel or contact name of a `*_messages` entity; "" when it has none.
+  _chatNameFromEntity(id, st) {
+    return this._stripDeviceName(st?.attributes?.friendly_name, id)
+      .replace(/\s*Messages$/i, "")
+      .trim();
+  }
+
   _discoverFromHass() {
     if (!this._hass?.states) return;
     const states = this._hass.states;
@@ -2579,11 +2023,11 @@ class MeshcoreChatCard extends HTMLElement {
         const idx = parseInt(cm[1], 10);
         if (seenChannels.has(idx)) continue;
         seenChannels.add(idx);
-        // friendly_name from integration is "<channel_name> Messages"
-        const fn = st.attributes?.friendly_name || "";
-        const name =
-          fn.replace(/\s*Messages\s*$/i, "").trim() || `Channel ${idx}`;
-        channels.push({ idx, name, entity_id: id });
+        const name = this._chatNameFromEntity(id, st);
+        // Leftover entity of an unused slot. get_channels adds the channel
+        // below if the device does have it.
+        if (!name && st.state === "unavailable") continue;
+        channels.push({ idx, name: name || `Channel ${idx}`, entity_id: id });
         continue;
       }
       const xm = id.match(contactRe);
@@ -2591,9 +2035,7 @@ class MeshcoreChatCard extends HTMLElement {
         const pk = xm[1].slice(0, 12);
         if (seenContacts.has(pk)) continue;
         seenContacts.add(pk);
-        const fn = st.attributes?.friendly_name || "";
-        const name =
-          fn.replace(/\s*Messages\s*$/i, "").trim() || pk.slice(0, 8);
+        const name = this._chatNameFromEntity(id, st) || pk.slice(0, 8);
         dmContacts.push({ pubkey_prefix: pk, name, entity_id: id });
       }
     }
@@ -2611,37 +2053,35 @@ class MeshcoreChatCard extends HTMLElement {
     }
 
     // Merge user-supplied channels (override discovered names if matched)
+    // Settings saved by older versions can hold names with the device name in
+    // front, so those are cleaned too.
     for (const c of this._config.channels) {
       if (typeof c?.idx !== "number") continue;
+      const name = this._stripDeviceName(c.name);
       const existing = channels.find((x) => x.idx === c.idx);
       if (existing) {
-        if (c.name) existing.name = c.name;
-      } else channels.push({ idx: c.idx, name: c.name || `Channel ${c.idx}` });
+        if (name) existing.name = name;
+      } else if (name || !c.name)
+        channels.push({ idx: c.idx, name: name || `Channel ${c.idx}` });
     }
     // Merge user-supplied contacts
     for (const c of this._config.contacts) {
       if (!c?.pubkey_prefix) continue;
       const pk = c.pubkey_prefix;
+      const name = this._stripDeviceName(c.name);
       const existing = dmContacts.find(
         (x) => pk.startsWith(x.pubkey_prefix) || x.pubkey_prefix.startsWith(pk),
       );
       if (existing) {
-        if (c.name) existing.name = c.name;
+        if (name) existing.name = name;
       } else
-        dmContacts.push({ pubkey_prefix: pk, name: c.name || pk.slice(0, 8) });
+        dmContacts.push({ pubkey_prefix: pk, name: name || pk.slice(0, 8) });
     }
 
     channels.sort((a, b) => a.idx - b.idx);
     dmContacts.sort((a, b) => a.name.localeCompare(b.name));
 
     // Filter out chats the user has explicitly closed (× in the sidebar).
-    // Snapshot full lists first so the "show hidden" footer can count them.
-    this._hiddenChannelKeys = channels
-      .map((c) => `ch:${c.idx}`)
-      .filter((k) => this._hiddenChats.has(k));
-    this._hiddenContactKeys = dmContacts
-      .map((c) => `dm:${c.pubkey_prefix}`)
-      .filter((k) => this._hiddenChats.has(k));
     const visibleChannels = channels.filter(
       (c) => !this._hiddenChats.has(`ch:${c.idx}`),
     );
@@ -2688,7 +2128,6 @@ class MeshcoreChatCard extends HTMLElement {
     // Keep a "raw" copy so unhide can restore without re-running discovery,
     // but expose only the visible subset to the rest of the card.
     this._allChannels = channels;
-    this._allContacts = dmContacts;
     this._discoveredChannels = visibleChannels;
     this._discoveredContacts = visibleContacts;
     this._discoveredNodes = nodes;
@@ -2715,6 +2154,8 @@ class MeshcoreChatCard extends HTMLElement {
         this._renderInput();
       }
     }
+    if (allKeys.some((k) => !this._historyLoaded.has(k) && states[this._entityIdFor(k)]))
+      this._backfillHistory();
   }
 
   _renderIfReady() {
@@ -2805,6 +2246,7 @@ class MeshcoreChatCard extends HTMLElement {
   async _refreshContactsFromService() {
     if (!this._hass) return;
     let list = null;
+    const clock = this._exec("get_time").catch(() => null);
     try {
       const resp = await this._callWithResponse("get_contacts");
       if (resp?.error)
@@ -2814,14 +2256,18 @@ class MeshcoreChatCard extends HTMLElement {
       console.debug("meshcore-chat-card: get_contacts unavailable:", err);
     }
     if (Array.isArray(list)) {
+      const companionTime = Number((await clock)?.time) || Date.now() / 1000;
       this._serviceContacts = list.map((c) => ({
         pubkey: c.public_key || "",
         pubkey_prefix: c.pubkey_prefix || (c.public_key || "").slice(0, 12),
         name: (c.adv_name || "").trim() || (c.public_key || "").slice(0, 8),
         type: typeof c.type === "number" ? c.type : null,
         added_to_node: c.added_to_node !== false,
-        last_advert: c.last_advert || 0,
+        heard: lastHeard(c, companionTime),
+        favourite: !!(c.flags & 1),
       }));
+      const { compare } = new Intl.Collator();
+      this._serviceContacts.sort((a, b) => compare(a.name, b.name));
     }
     if (this._pane === "settings" && this._settingsTab === "contacts") {
       this._renderSettingsPanel();
@@ -2850,6 +2296,131 @@ class MeshcoreChatCard extends HTMLElement {
   }
   _removeContactFromDevice(pk) {
     return this._contactOp("remove", pk);
+  }
+
+  // Remove discovered contacts from Home Assistant. The radio is not touched.
+  // Contacts of one list ("device" or "discovered") not heard for some days.
+  // Unknown ages are kept, and so is what the user evidently cares about on
+  // the device: favourites, pins, and nodes with their own sensors.
+  _staleContacts(kind, days) {
+    if (!Number.isInteger(days) || days < 1) return [];
+    const limit = Date.now() / 1000 - days * 86400;
+    const stale = (this._serviceContacts || []).filter(
+      (c) =>
+        c.added_to_node === (kind === "device") && c.heard && c.heard < limit,
+    );
+    if (kind !== "device" || !stale.length) return stale;
+    const kept = new Set();
+    for (const id of Object.keys(this._hass?.states || {})) {
+      const m = id.match(/^sensor\.meshcore_([a-f0-9]{10})_/);
+      if (m) kept.add(m[1]);
+    }
+    const pins = (this._config.contacts || [])
+      .map((p) => String(p?.pubkey_prefix || "").toLowerCase())
+      .filter(Boolean);
+    return stale.filter(
+      (c) =>
+        !c.favourite &&
+        !kept.has(c.pubkey.slice(0, 10)) &&
+        !pins.some((p) => c.pubkey.startsWith(p)),
+    );
+  }
+
+  _pruneLabel(kind) {
+    const run = this._pruning;
+    if (run?.kind === kind) return `Stop (${run.done} of ${run.total})`;
+    const n = this._staleContacts(kind, this._pruneDays[kind]).length;
+    return `${kind === "device" ? "Remove" : "Forget"} ${n} stale`;
+  }
+
+  _updatePruneButton(kind) {
+    const btn = this.shadowRoot?.querySelector(`[data-prune="${kind}"]`);
+    if (!btn) return;
+    const run = this._pruning;
+    btn.textContent = this._pruneLabel(kind);
+    btn.disabled = run
+      ? run.kind !== kind || run.stop
+      : !this._staleContacts(kind, this._pruneDays[kind]).length;
+  }
+
+  async _pruneContacts(kind) {
+    if (this._pruning) {
+      this._pruning.stop = true;
+      this._updatePruneButton(kind);
+      return;
+    }
+    const days = this._pruneDays[kind];
+    const stale = this._staleContacts(kind, days);
+    if (!stale.length) return;
+    const n = `${stale.length} contact${stale.length === 1 ? "" : "s"}`;
+    if (
+      !confirm(
+        kind === "device"
+          ? `Remove ${n} not heard for ${days} day(s) from the device?\n\nFavourites, sidebar pins and nodes with their own sensors are kept. A removed node stays in the Discovered list, and you can add it again.`
+          : `Forget ${n} not heard for ${days} day(s)?\n\nThis also removes their entities from Home Assistant. A forgotten node comes back when it advertises again.`,
+      )
+    )
+      return;
+    const run = (this._pruning = {
+      kind,
+      done: 0,
+      total: stale.length,
+      stop: false,
+    });
+    let failed = 0;
+    let error = "";
+    for (const c of stale) {
+      if (run.stop || !this.isConnected) break;
+      this._updatePruneButton(kind);
+      try {
+        if (kind === "device")
+          await this._exec(`remove_contact ${quoteArg(c.pubkey)}`);
+        else
+          await this._hass.callService(
+            "meshcore",
+            "remove_discovered_contact",
+            this._svcData({ pubkey_prefix: c.pubkey }),
+            undefined,
+            false,
+          );
+        run.done++;
+      } catch (err) {
+        failed++;
+        error = err?.message || String(err);
+        // Most likely the link is gone; don't hammer it.
+        if (failed >= 5) break;
+      }
+      // Every removal updates Home Assistant's entities: leave it some air.
+      await new Promise((res) => setTimeout(res, 50));
+    }
+    this._pruning = null;
+    this._contactStatus = {
+      cls: failed ? "err" : "ok",
+      text:
+        `${kind === "device" ? "Removed" : "Forgot"} ${run.done} of ${n}.` +
+        (failed ? ` ${failed} failed: ${error}` : ""),
+    };
+    await this._refreshContactsFromService();
+  }
+
+  async _forgetContacts(service, data, doneText) {
+    try {
+      if (!this._isAdmin)
+        throw new Error("This action needs a Home Assistant administrator");
+      await this._hass.callService("meshcore", service, this._svcData(data));
+      await this._refreshContactsFromService();
+      this._contactStatus = {
+        cls: "ok",
+        text: typeof doneText === "function" ? doneText() : doneText,
+      };
+    } catch (err) {
+      this._contactStatus = {
+        cls: "err",
+        text: `Could not forget: ${err?.message || err}`,
+      };
+    }
+    if (this._pane === "settings" && this._settingsTab === "contacts")
+      this._renderSettingsPanel();
   }
 
   _nodeTypeLabel(type) {
@@ -2900,10 +2471,7 @@ class MeshcoreChatCard extends HTMLElement {
 
     this._hass.connection
       .subscribeEvents((event) => this._handleEvent(event), "meshcore_message")
-      .then((unsub) => {
-        this._unsubscribe = unsub;
-        this._unsubscribers.push(unsub);
-      })
+      .then((unsub) => this._unsubscribers.push(unsub))
       .catch((err) =>
         console.warn("meshcore-chat-card: event subscription failed", err),
       );
@@ -2918,6 +2486,8 @@ class MeshcoreChatCard extends HTMLElement {
     for (const [type, fn] of [
       ["meshcore_message_sent", (e) => this._handleMessageSent(e)],
       ["meshcore_message_send_failed", (e) => this._handleSendFailed(e)],
+      ["meshcore_connected", (e) => this._handleLink(e, false)],
+      ["meshcore_disconnected", (e) => this._handleLink(e, true)],
     ]) {
       this._hass.connection
         .subscribeEvents(fn, type)
@@ -2930,9 +2500,37 @@ class MeshcoreChatCard extends HTMLElement {
     // Server dropped all subscriptions on reconnect — clear the stale handles
     // and re-subscribe so messages resume without a page refresh.
     this._unsubscribers = [];
-    this._unsubscribe = null;
     this._subscribe();
     this._loadIntegrationConfig();
+  }
+
+  // First sensor of this companion whose ID starts with the given key.
+  _companionSensor(key) {
+    if (!this._devicePrefix) return null;
+    const pfx = `sensor.meshcore_${this._devicePrefix}_${key}`;
+    const states = this._hass?.states || {};
+    const id = Object.keys(states).find((k) => k.startsWith(pfx));
+    return id ? states[id] : null;
+  }
+
+  // Follow the sensor only when it changes: the events arrive first, and a
+  // state that has not caught up yet must not undo them.
+  _updateLinkFromSensor() {
+    const status = this._companionSensor("node_status")?.state;
+    if (!status || status === "unknown" || status === this._lastNodeStatus)
+      return;
+    this._lastNodeStatus = status;
+    this._setLinkDown(status !== "online");
+  }
+
+  _handleLink(event, down) {
+    if (this._ownsEvent(event?.data || {})) this._setLinkDown(down);
+  }
+
+  _setLinkDown(down) {
+    this._linkDown = down;
+    const el = this.shadowRoot?.getElementById("link-banner");
+    if (el) el.hidden = !down;
   }
 
   // The companion accepted a message. Tag the optimistic echo with the
@@ -2976,6 +2574,7 @@ class MeshcoreChatCard extends HTMLElement {
       rejected: "Rejected by the device",
       send_failed: "Send failed",
       traffic_policy: "Held back by the mesh traffic policy",
+      too_long: "Message is too long",
     };
     const why = reasons[d.reason] || d.reason || "Send failed";
     m.meta.progressive = false;
@@ -3052,7 +2651,11 @@ class MeshcoreChatCard extends HTMLElement {
       key = `dm:${contact.pubkey_prefix}`;
       sender = d.outgoing
         ? myName || d.sender_name || "Me"
-        : d.sender_name || contact.name;
+        : // Room servers relay posts: name the author, not the room.
+          d.author ||
+          (d.signature
+            ? `Unknown (${String(d.signature).slice(0, 6)})`
+            : d.sender_name || contact.name);
       text = d.message || "";
       isOwn = !!d.outgoing;
     } else {
@@ -3231,28 +2834,54 @@ class MeshcoreChatCard extends HTMLElement {
   // ── Logbook history backfill ──────────────────────────────────────
   async _loadHistoryForActive() {
     if (!this._hass || !this._activeKey || this._pane !== "chats") return;
-    // Capture key immediately — before any await — so a channel switch mid-fetch
-    // cannot cause history from channel A to land in channel B's message array.
-    const key = this._activeKey;
-    if (this._historyLoaded.has(key)) return;
-    const entityId = this._entityIdFor(key);
-    if (!entityId) {
+    if (!this._entityIdFor(this._activeKey)) {
       // No entity ID yet (prefix unknown); don't mark as loaded so a retry can succeed.
       if (this.shadowRoot?.getElementById("messages-area"))
         this._renderMessages();
       return;
     }
+    await this._loadHistory(this._activeKey);
+  }
+
+  // Loads the other chats too, so the list shows their last messages. One
+  // request per chat (logbook rows don't say which entity they belong to),
+  // one at a time to go easy on the recorder.
+  _backfillHistory() {
+    if (this._backfillTimer) return;
+    this._backfillTimer = setTimeout(async () => {
+      try {
+        const next = () =>
+          this.isConnected &&
+          this._chatKeys().find(
+            (k) =>
+              !this._historyLoaded.has(k) &&
+              this._hass.states[this._entityIdFor(k)],
+          );
+        for (let key = next(); key; key = next()) await this._loadHistory(key);
+      } finally {
+        this._backfillTimer = null;
+      }
+    }, 500);
+  }
+
+  async _loadHistory(key) {
+    const entityId = this._entityIdFor(key);
+    if (!entityId || this._historyLoaded.has(key)) return;
     this._historyLoaded.add(key);
 
     const hours = Math.max(1, this._config.history_hours || 24);
-    const start = new Date(Date.now() - hours * 3600 * 1000).toISOString();
+    const start = new Date(
+      this._historyFrom.get(key) ?? Date.now() - hours * 3600 * 1000,
+    ).toISOString();
+    this._historyFrom.delete(key);
     try {
       const events = await this._hass.callWS({
         type: "logbook/get_events",
         start_time: start,
         entity_ids: [entityId],
       });
-      if (!Array.isArray(events)) return;
+      // The chat was closed in the meantime.
+      if (!Array.isArray(events) || !this._historyLoaded.has(key)) return;
       const myName = this._myName;
       for (const ev of events) {
         // Logbook entries from this integration carry "<channel> Sender: msg"
@@ -3291,8 +2920,9 @@ class MeshcoreChatCard extends HTMLElement {
     if (key === this._activeKey) {
       this._renderMessages();
       this._renderHeader();
-      this._renderSidebarList();
     }
+    if (this._pane === "chats" && this.shadowRoot?.firstChild)
+      this._renderSidebarList();
   }
 
   // ── Outbox: delivery state of our own messages, kept across reloads ──
@@ -3436,26 +3066,6 @@ class MeshcoreChatCard extends HTMLElement {
     }
   }
 
-  _flashMessage(key, predicate) {
-    const area = this.shadowRoot.getElementById("messages-area");
-    if (!area) return;
-    const rows = area.querySelectorAll(".msg-row");
-    for (const row of rows) {
-      if (predicate(row)) {
-        const bubble = row.querySelector(".msg-bubble");
-        if (bubble) {
-          bubble.classList.remove("flash");
-          // restart animation
-          // eslint-disable-next-line no-unused-expressions
-          bubble.offsetWidth;
-          bubble.classList.add("flash");
-          row.scrollIntoView({ behavior: "smooth", block: "center" });
-        }
-        return;
-      }
-    }
-  }
-
   _entityIdFor(key) {
     if (!this._devicePrefix) return null;
     const dev = this._devicePrefix;
@@ -3547,6 +3157,66 @@ class MeshcoreChatCard extends HTMLElement {
       throw e;
     }
     return resp;
+  }
+
+  // Run a command of the companion firmware's own CLI. It reports failures as
+  // plain reply text.
+  async _execCli(text) {
+    const resp = await this._exec(`run_cli_command ${quoteArg(text)}`);
+    const reply = String(resp?.text ?? "").trim();
+    if (!reply || /^(err|unknown)/i.test(reply))
+      throw new Error(reply || "No reply from the companion");
+    return reply.replace(/^>\s*/, "");
+  }
+
+  // Everything the companion can report about its own settings. Local queries
+  // only, nothing is sent over the mesh. Values it can't report are left out.
+  async _readCompanionSettings() {
+    const ask = (c) => this._exec(c).then((v) => v || {}).catch(() => ({}));
+    const [self, info, tuning, autoAdd, vars] = await Promise.all([
+      ask("send_appstart"),
+      ask("send_device_query"),
+      ask("get_tuning"),
+      ask("get_autoadd_config"),
+      ask("get_custom_vars"),
+    ]);
+    const out = {
+      deviceName: self.name,
+      firmware: info.ver,
+      hardware: info.model,
+      publicKey: self.public_key,
+      radioFreq: self.radio_freq,
+      radioBw: self.radio_bw,
+      radioSf: self.radio_sf,
+      radioCr: self.radio_cr,
+      txPower: self.tx_power,
+      maxTxPower: self.max_tx_power,
+      repeat: info.repeat,
+      rxDelay: tuning.rx_delay,
+      airtimeFactor: tuning.airtime_factor,
+      lat: self.adv_lat,
+      lon: self.adv_lon,
+      advertLocPolicy: self.adv_loc_policy,
+      pathHashMode: info.path_hash_mode,
+      multiAcks: self.multi_acks,
+      telemetryBase: self.telemetry_mode_base,
+      telemetryLoc: self.telemetry_mode_loc,
+      telemetryEnv: self.telemetry_mode_env,
+      autoAdd: autoAdd.config,
+      autoAddHops: autoAdd.max_hops,
+    };
+    // An empty result comes back as {event, command}.
+    if (vars.event !== "custom_vars" && Object.keys(vars).length)
+      out.customVars = vars;
+    if (info["fw ver"] >= 14)
+      await Promise.all(
+        DEVICE_SELECTS.filter((d) => d.cli).map(async (d) => {
+          const v = await this._execCli(`get ${d.cli}`).catch(() => null);
+          if (v === "on" || v === "off") out[d.key] = v;
+        }),
+      );
+    for (const k of Object.keys(out)) if (out[k] == null) delete out[k];
+    return out;
   }
 
   // UTF-8 byte limit for the message being composed in `key` ("auto" derives
@@ -3925,7 +3595,7 @@ class MeshcoreChatCard extends HTMLElement {
     const all = [...(this._allChannels || []), ...(this._serviceChannels || [])];
     const name = String(all.find((c) => c.idx === idx)?.name || "").trim();
     let secretHex = null;
-    if (/^public$/i.test(name)) secretHex = "8b3387e9c5cdea6ac9e5edbaa115cd72";
+    if (isPublicName(name)) secretHex = PUBLIC_CHANNEL_KEY;
     else if (name.startsWith("#")) secretHex = await sha256Hex32(name);
     if (!secretHex) return null;
     const bytes = new Uint8Array(
@@ -4097,49 +3767,7 @@ class MeshcoreChatCard extends HTMLElement {
       el.innerHTML = `<div class="console-empty">No commands yet.<br>Type a MeshCore command below and press Enter.<br><span style="opacity:0.55">e.g. <code>send_advert</code> · <code>reset_path &lt;pubkey_prefix&gt;</code></span></div>`;
       return;
     }
-    el.innerHTML = this._consoleLogs
-      .map((entry, i) => {
-        const time = new Date(entry.ts).toLocaleTimeString([], {
-          hour: "2-digit",
-          minute: "2-digit",
-          second: "2-digit",
-        });
-        const badgeCls = entry.status;
-        const badgeLabel =
-          entry.status === "pending"
-            ? "…"
-            : entry.status === "ok"
-              ? "✓ ok"
-              : "✗ err";
-        const extraRow = entry.error
-          ? `<div class="console-error-text">${esc(entry.error)}</div>`
-          : entry.output
-            ? `<div class="console-output">${esc(entry.output)}</div>`
-            : "";
-        const consoleCopyIcon = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`;
-        return `<div class="console-entry ${entry.status}" data-entry-idx="${i}">
-        <div class="console-entry-row">
-          <span class="console-prompt">&gt;</span>
-          <span class="console-cmd">${esc(entry.cmd)}</span>
-          <span class="console-ts">${esc(time)}</span>
-          <span class="console-badge ${badgeCls}">${badgeLabel}</span>
-          <button class="console-copy-btn" data-console-copy-idx="${i}" title="Copy command">${consoleCopyIcon}</button>
-        </div>
-        ${extraRow}
-      </div>`;
-      })
-      .join("");
-    // Wire console copy buttons.
-    el.querySelectorAll(".console-copy-btn").forEach((btn) => {
-      btn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        const idx = parseInt(btn.dataset.consoleCopyIdx, 10);
-        const entry = this._consoleLogs[idx];
-        if (!entry) return;
-        const text = entry.output ? `${entry.cmd}\n${entry.output}` : entry.cmd;
-        navigator.clipboard.writeText(text).catch(() => {});
-      });
-    });
+    renderConsoleEntries(el, this._consoleLogs);
     el.scrollTop = el.scrollHeight;
   }
 
@@ -4151,7 +3779,7 @@ class MeshcoreChatCard extends HTMLElement {
       <div class="console-input-wrap">
         <span class="console-prompt-label">&gt;</span>
         <input class="console-input" placeholder="Enter MeshCore command…" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-bwignore />
-        <button class="console-send-btn"${this._consoleSending ? " disabled" : ""}>Run</button>
+        ${button("Run", 'class="console-send-btn"', { kind: "primary", disabled: this._consoleSending })}
       </div>`;
     const input = el.querySelector(".console-input");
     const btn = el.querySelector(".console-send-btn");
@@ -4211,15 +3839,14 @@ class MeshcoreChatCard extends HTMLElement {
   }
 
   // Channel management: create / set a channel via execute_command set_channel.
-  // Mirrors the docs recipe: set_channel <idx> <name> <sha256(name)[:32]>
-  async _addChannel(idx, name) {
+  async _addChannel(idx, name, typedKey) {
     if (!this._hass) return;
     const trimmed = String(name || "").trim();
     if (!trimmed) return;
     if (!Number.isInteger(idx) || idx < 0 || idx > 255) return;
     try {
-      const hash = await sha256Hex32(trimmed);
-      await this._exec(`set_channel ${idx} ${trimmed} ${hash}`);
+      const { key: secret, generated } = await channelKeyFor(trimmed, typedKey);
+      await this._exec(`set_channel ${idx} ${quoteArg(trimmed)} ${secret}`);
       // Optimistic local insertion so it appears immediately
       const existing = this._discoveredChannels.find((c) => c.idx === idx);
       if (existing) existing.name = trimmed;
@@ -4229,6 +3856,14 @@ class MeshcoreChatCard extends HTMLElement {
       if (!this._messages[key]) this._messages[key] = [];
       if (!(key in this._unread)) this._unread[key] = 0;
       this._showAddChannel = false;
+      // Shown once, in memory only; Settings → Channels can show it again.
+      if (generated)
+        this._appendMessage(key, {
+          sender: "system",
+          text: `Private channel created with a random key: ${secret} — others need this name and key to join. Share it over a secure channel.`,
+          ts: Date.now(),
+          own: false,
+        });
       this._navigate({ pane: "chats", key });
       this._renderSidebar();
       // Re-pull canonical channel list so subsequent sends see the new idx.
@@ -4237,6 +3872,15 @@ class MeshcoreChatCard extends HTMLElement {
       console.error("meshcore-chat-card: set_channel failed", err);
       alert(`Failed to set channel ${idx}: ${err?.message || err}`);
     }
+  }
+
+  // Read a channel's key from the device (administrators only).
+  async _readChannelKey(idx) {
+    const resp = await this._exec(`get_channel ${idx}`);
+    const key = String(resp?.channel_secret ?? "").toLowerCase();
+    if (!/^[0-9a-f]{32}$/.test(key))
+      throw new Error("the device did not return the channel key");
+    return key;
   }
 
   // ── Routing ───────────────────────────────────────────────────────
@@ -4445,10 +4089,15 @@ class MeshcoreChatCard extends HTMLElement {
       max_message_bytes: this._config.max_message_bytes ?? "auto",
     };
     this._draftChannels = this._settings.channels?.length
-      ? this._settings.channels.map((c) => ({ ...c }))
+      ? this._settings.channels
+          .map((c) => ({ ...c, name: this._stripDeviceName(c.name) }))
+          .filter((c) => c.name)
       : this._discoveredChannels.map((c) => ({ idx: c.idx, name: c.name }));
     this._draftContacts = this._settings.contacts?.length
-      ? this._settings.contacts.map((c) => ({ ...c }))
+      ? this._settings.contacts.map((c) => ({
+          ...c,
+          name: this._stripDeviceName(c.name) || c.pubkey_prefix.slice(0, 8),
+        }))
       : this._discoveredContacts.map((c) => ({
           pubkey_prefix: c.pubkey_prefix,
           name: c.name,
@@ -4556,8 +4205,9 @@ class MeshcoreChatCard extends HTMLElement {
     const unread = Object.values(this._unread).reduce((a, b) => a + b, 0);
     const onSettings = p === "settings";
     const onConsole = p === "console";
-    shadow.innerHTML = `<style>${STYLE}</style><div class="card" data-pane="${p}">
+    shadow.innerHTML = `<style>${NATIVE_STYLE}${CONSOLE_STYLE}${STYLE}</style><ha-card class="card" data-pane="${p}">
       ${this._renderTopBar(unread)}
+      ${alertBox("warning", "Companion is not connected. Messages cannot be sent or received.", `id="link-banner" role="status"${this._linkDown ? "" : " hidden"}`)}
       <div class="main-content">
         <div class="sidebar" id="sidebar" style="${onSettings ? "display:none" : ""}"></div>
         <div class="chat-panel" style="${onSettings ? "display:none" : ""}">
@@ -4576,7 +4226,7 @@ class MeshcoreChatCard extends HTMLElement {
         <div class="settings-panel" id="panel-settings" style="${onSettings ? "" : "display:none"}"></div>
       </div>
       ${onConsole ? `<div class="input-area" id="input-area"></div>` : ""}
-    </div>`;
+    </ha-card>`;
 
     this._wireTopBar();
 
@@ -4593,26 +4243,22 @@ class MeshcoreChatCard extends HTMLElement {
 
   // Pane switcher. The sidebar panel overrides both methods with an app bar.
   _renderTopBar(unread) {
-    const p = this._pane;
-    const tab = (pane, label, badge) =>
-      `<button class="top-tab${p === pane ? " active" : ""}" data-pane="${pane}">
-          ${label}${badge ? `<span class="top-tab-badge">${badge}</span>` : ""}
-        </button>`;
-    return `<div class="top-tab-bar">
-        ${tab("chats", "Chat", unread)}
-        ${tab("nodes", "Nodes", this._discoveredNodes.length)}
-        ${tab("console", "Console")}
-        ${tab("settings", "Settings")}
-      </div>`;
+    return tabs(
+      [
+        { id: "chats", label: "Chat", badge: unread },
+        { id: "nodes", label: "Nodes", badge: this._discoveredNodes.length },
+        { id: "console", label: "Console" },
+        { id: "settings", label: "Settings" },
+      ],
+      this._pane,
+      "top-tabs",
+    );
   }
 
   _wireTopBar() {
-    this.shadowRoot
-      .querySelector(".top-tab-bar")
-      .addEventListener("click", (e) => {
-        const btn = e.target.closest(".top-tab");
-        if (btn) this._setPane(btn.dataset.pane);
-      });
+    onTab(this.shadowRoot, (pane) => {
+      if (pane !== this._pane) this._setPane(pane);
+    });
   }
 
   _wireScrollToBottom() {
@@ -4638,105 +4284,107 @@ class MeshcoreChatCard extends HTMLElement {
     const totalUnread = Object.values(this._unread).reduce((a, b) => a + b, 0);
     const onChats = this._pane === "chats";
 
+    const chip = (label, attrs, active) =>
+      button(label, `class="filter-tab" ${attrs} aria-pressed="${active}"`, {
+        kind: active ? "normal" : "plain",
+        size: "xs",
+      });
     let filterTabs = "";
     let addForm = "";
     if (onChats) {
       filterTabs = `
         <div class="filter-tabs">
-          <button class="filter-tab ${this._filter === "all" ? "active" : ""}" data-filter="all">All</button>
-          <button class="filter-tab ${this._filter === "unread" ? "active" : ""}" data-filter="unread">
-            Unread${totalUnread ? ` (${totalUnread})` : ""}
-          </button>
-          <button class="filter-tab ${this._filter === "channels" ? "active" : ""}" data-filter="channels"># Ch</button>
-          <button class="filter-tab ${this._filter === "dms" ? "active" : ""}" data-filter="dms">DMs</button>
+          ${chip(`All`, `data-filter="all"`, this._filter === "all")}
+          ${chip(`Unread${totalUnread ? ` (${totalUnread})` : ""}`, `data-filter="unread"`, this._filter === "unread")}
+          ${chip(`# Ch`, `data-filter="channels"`, this._filter === "channels")}
+          ${chip(`DMs`, `data-filter="dms"`, this._filter === "dms")}
         </div>`;
       if (this._showAddChannel) {
         addForm = `
           <div class="add-form">
             <div class="add-form-row">
-              <input class="idx" type="number" min="0" max="255" placeholder="idx" />
-              <input class="name" type="text" placeholder="#channel-name" maxlength="32" />
+              ${field('class="idx"', { type: "number", min: 0, max: 255, label: "Index" })}
+              ${field('class="name"', { label: "Name", placeholder: "#channel-name" })}
             </div>
-            <div class="add-form-row">
-              <button class="cancel" data-action="cancel-add">Cancel</button>
-              <button data-action="commit-add">Set channel</button>
+            ${field('class="key"', { label: "Key (private channels, optional)" })}
+            <div class="add-form-row end">
+              ${button("Cancel", 'data-action="cancel-add"', { kind: "plain" })}
+              ${button("Set channel", 'data-action="commit-add"', { kind: "primary" })}
             </div>
-            <div class="hint">Hash is auto-derived (sha256, 32 chars). Use <code>#name</code> for community channels.</div>
+            <div class="hint"><code>#name</code> is a community channel anyone can join by name. Any other name is private: paste its 32-character key to join, or leave the key empty to create one.</div>
           </div>`;
       }
     } else if (this._pane === "nodes") {
       filterTabs = `
         <div class="filter-tabs">
-          <button class="filter-tab ${this._nodeFilter === "all" ? "active" : ""}" data-node-filter="all">All</button>
-          <button class="filter-tab ${this._nodeFilter === "clients" ? "active" : ""}" data-node-filter="clients">Clients</button>
-          <button class="filter-tab ${this._nodeFilter === "repeaters" ? "active" : ""}" data-node-filter="repeaters">Repeaters</button>
+          ${chip(`All`, `data-node-filter="all"`, this._nodeFilter === "all")}
+          ${chip(`Clients`, `data-node-filter="clients"`, this._nodeFilter === "clients")}
+          ${chip(`Repeaters`, `data-node-filter="repeaters"`, this._nodeFilter === "repeaters")}
         </div>`;
     } else if (this._pane === "console") {
       const CMDS = [
-        { sig: "send_advert", desc: "Broadcast presence to mesh" },
-        { sig: "reset_path <pubkey_prefix>", desc: "Reset path to contact" },
+        { sig: "send_advert [true]", desc: "Zero-hop advert, true floods it" },
+        { sig: "send_appstart", desc: "Show the companion's settings" },
+        { sig: "send_device_query", desc: "Show firmware and hardware" },
         { sig: "get_bat", desc: "Get battery level" },
         { sig: "get_time", desc: "Get device time" },
+        { sig: "get_stats_core", desc: "Battery, uptime and queue" },
+        { sig: "get_stats_radio", desc: "Noise floor, RSSI, SNR, airtime" },
+        { sig: "get_stats_packets", desc: "Packet counters" },
+        { sig: "get_channel <idx>", desc: "Show a channel, with its key" },
+        { sig: "set_channel <idx> <name> <key>", desc: "Set channel" },
         { sig: "set_name <name>", desc: "Set node name" },
         {
-          sig: "set_radio <freq> <bw> <sf> <cr>",
+          sig: "set_radio <freq> <bw> <sf> <cr> [repeat]",
           desc: "Set radio parameters",
         },
-        { sig: "set_tx_power <tx>", desc: "Set TX power" },
-        { sig: "set_radio.rxgain <val>", desc: "Set RX gain" },
+        { sig: "set_tx_power <dbm>", desc: "Set TX power" },
         { sig: "set_coords <lat> <lon>", desc: "Set GPS coordinates" },
-        { sig: "set_channel <idx> <name> <hash>", desc: "Set channel" },
-        { sig: "set_path_hash_mode <0|1>", desc: "Set path hash mode" },
-        { sig: "get_msg <offset>", desc: "Get message at offset" },
-        { sig: "send_login <key> <password>", desc: "Login to contact" },
-        { sig: "send_msg <key> <text>", desc: "Send direct message" },
+        { sig: "set_path_hash_mode <0|1|2>", desc: "Set path hash mode" },
+        {
+          sig: 'run_cli_command "<command>"',
+          desc: "Firmware CLI, e.g. get radio.rxgain (fw ≥ 1.18)",
+        },
+        { sig: "reset_path <contact>", desc: "Reset path to contact" },
+        { sig: "send_msg <contact> <text>", desc: "Send direct message" },
+        {
+          sig: "send_login_sync <contact> <password>",
+          desc: "Log in to a repeater or room",
+        },
+        { sig: "send_cmd <contact> <command>", desc: "Command a repeater" },
+        { sig: "req_status_sync <contact>", desc: "Request repeater status" },
       ];
-      filterTabs = `<div class="cmd-list">
-        <div class="cmd-list-title">Available Commands${this._isAdmin ? "" : " (administrators only)"}</div>
-        ${CMDS.map(
-          (c, i) => `<div class="cmd-item" data-cmd-idx="${i}">
-          <div class="cmd-sig">${esc(c.sig)}</div>
-          <div class="cmd-desc">${esc(c.desc)}</div>
-        </div>`,
-        ).join("")}
-      </div>`;
+      filterTabs = commandList(
+        `Available Commands${this._isAdmin ? "" : " (administrators only)"}`,
+        CMDS,
+      );
     }
 
     const addBtn = onChats
-      ? `<button class="add-btn" title="Add # channel" data-action="toggle-add">+</button>`
+      ? iconButton("mdi:plus", "Add # channel", 'data-action="toggle-add"')
       : "";
-    const advertBtn = `<button class="add-btn advert-btn" title="Send advert (announce yourself to the mesh)" data-action="open-advert">
-      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
-        <path d="M5 12a7 7 0 0 1 14 0"/>
-        <path d="M2 12a10 10 0 0 1 20 0"/>
-        <circle cx="12" cy="13" r="2"/>
-        <line x1="12" y1="15" x2="12" y2="22"/>
-      </svg>
-    </button>`;
+    const advertBtn = iconButton(
+      "mdi:access-point",
+      "Send advert (announce yourself to the mesh)",
+      'class="advert-btn" data-action="open-advert"',
+    );
 
     el.innerHTML = `
       <div class="sidebar-header"${this._pane === "console" ? ' style="display:none"' : ""}>
-        <div class="sidebar-title">
-          <span>MeshCore</span>
-          <span style="display:flex;gap:4px;position:relative" id="header-actions">${addBtn}${advertBtn}</span>
-        </div>
-        ${
-          this._pane !== "console"
-            ? `<div class="search-box">
-          <ha-icon icon="mdi:magnify"></ha-icon>
-          <input class="search-input" placeholder="${onChats ? "Search chats…" : "Search nodes…"}" />
-        </div>`
-            : ""
-        }
+        ${field('class="search-input"', {
+          type: "search",
+          label: onChats ? "Search chats" : "Search nodes",
+          value: this._search,
+        })}
+        <div id="header-actions">${addBtn}${advertBtn}</div>
       </div>
       ${filterTabs}
       ${addForm}
       ${this._pane !== "console" ? `<div class="channel-list" id="channel-list"></div>` : ""}`;
 
-    // Restore search value & cursor without re-creating the input
+    hydrate(el, this._hass);
     const searchInput = el.querySelector(".search-input");
     if (searchInput) {
-      searchInput.value = this._search;
       searchInput.addEventListener("input", (e) => {
         this._search = e.target.value;
         // Partial render — keeps focus & caret position in the input.
@@ -4774,11 +4422,12 @@ class MeshcoreChatCard extends HTMLElement {
     const commitBtn = el.querySelector('[data-action="commit-add"]');
     if (commitBtn)
       commitBtn.addEventListener("click", () => {
-        const idxEl = el.querySelector(".add-form input.idx");
-        const nameEl = el.querySelector(".add-form input.name");
+        const idxEl = el.querySelector(".add-form .idx");
+        const nameEl = el.querySelector(".add-form .name");
         const idx = parseInt(idxEl?.value, 10);
         const name = nameEl?.value || "";
-        this._addChannel(idx, name);
+        const key = el.querySelector(".add-form .key")?.value || "";
+        this._addChannel(idx, name, key);
       });
 
     const advertBtnEl = el.querySelector('[data-action="open-advert"]');
@@ -4788,18 +4437,13 @@ class MeshcoreChatCard extends HTMLElement {
         this._toggleAdvertMenu();
       });
 
-    el.querySelectorAll(".cmd-item[data-cmd-idx]").forEach((item) => {
-      item.addEventListener("click", () => {
-        const sig = item.querySelector(".cmd-sig")?.textContent?.trim() ?? "";
-        // Strip placeholder tokens (<…>) and trailing space so the user fills them in.
-        const base = sig.replace(/<[^>]+>/g, "").replace(/\s+$/, "");
-        const input = this.shadowRoot.querySelector(".console-input");
-        if (input) {
-          input.value = base;
-          input.focus();
-        }
-        this.classList.add("mobile-show-chat");
-      });
+    onCommandPick(el, (text) => {
+      const input = this.shadowRoot.querySelector(".console-input");
+      if (input) {
+        input.value = text;
+        input.focus();
+      }
+      this.classList.add("mobile-show-chat");
     });
 
     this._renderSidebarList();
@@ -4910,16 +4554,13 @@ class MeshcoreChatCard extends HTMLElement {
     if (this._pane === "console") {
       const count = this._consoleLogs.length;
       el.innerHTML = `
-        <button class="mobile-back" data-action="mobile-back" title="Back" aria-label="Back">‹</button>
+        ${iconButton("mdi:arrow-left", "Back", 'class="mobile-back" data-action="mobile-back"')}
         <div class="chat-header-icon" style="background:#1e293b33;color:#94a3b8;border:1.5px solid #94a3b844;font-family:monospace">&gt;_</div>
-        <div><div class="chat-header-name">Console</div></div>
-        <div class="chat-header-sub">${count} command${count === 1 ? "" : "s"}</div>
-        <button class="hops-toggle" data-action="clear-console" title="Clear log">
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-            <polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4h6v2"/>
-          </svg>
-          Clear
-        </button>
+        <div class="chat-header-info">
+          <div class="chat-header-name">Console</div>
+          <div class="chat-header-sub">${count} command${count === 1 ? "" : "s"}</div>
+        </div>
+        ${iconButton("mdi:delete-sweep", "Clear log", 'data-action="clear-console"')}
         <div class="status-dot" title="Connected"></div>`;
       el.querySelector('[data-action="mobile-back"]')?.addEventListener(
         "click",
@@ -4958,52 +4599,53 @@ class MeshcoreChatCard extends HTMLElement {
     // Show the hops-toggle only on chat keys (it has no meaning on node detail).
     const isChat = key.startsWith("ch:") || key.startsWith("dm:");
     const hopsBtn = isChat
-      ? `<button class="hops-toggle ${this._showHops ? "on" : ""}"
-                 data-action="toggle-hops"
-                 title="${this._showHops ? "Hide" : "Show"} hops & repeater info under messages"
-                 aria-pressed="${this._showHops}">
-           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-             <circle cx="5" cy="12" r="2"/>
-             <circle cx="12" cy="12" r="2"/>
-             <circle cx="19" cy="12" r="2"/>
-             <path d="M7 12h3M14 12h3"/>
-           </svg>
-         </button>`
+      ? iconButton(
+          "mdi:transit-connection-variant",
+          `${this._showHops ? "Hide" : "Show"} hops & repeater info under messages`,
+          `class="hops-toggle ${this._showHops ? "on" : ""}" data-action="toggle-hops"`,
+        )
       : "";
 
     const isChannel = key.startsWith("ch:");
+    let scopeBtn = "";
     let scopePickerHtml = "";
     if (isChannel) {
       this._loadScopeStateIfNeeded();
       const selScope = this._channelScopes[key] || "";
-      const opts = [`<option value="">global</option>`]
-        .concat(
-          this._availableScopes.map(
-            (s) =>
-              `<option value="${esc(s)}"${s === selScope ? " selected" : ""}>${esc(s)}</option>`,
-          ),
-        )
-        .join("");
+      const open = this._scopeOpenKey === key;
+      scopeBtn = button(
+        `${selScope || "global"} ${open ? "▴" : "▾"}`,
+        `data-action="scope-toggle" aria-expanded="${open}" title="Scope of the messages you send here"`,
+        { kind: selScope ? "normal" : "plain" },
+      );
       scopePickerHtml = `
-        <div class="scope-row">
-          <select class="scope-select" data-action="scope-select">${opts}</select>
-          <button class="scope-add-btn" data-action="scope-add" title="Add scope">+</button>
-          <input class="scope-new-input" data-action="scope-new-input" placeholder="#region" hidden />
-          <button class="scope-new-confirm" data-action="scope-new-confirm" hidden title="Confirm">✓</button>
+        <div class="scope-row"${open ? "" : " hidden"}>
+          ${field('class="scope-select" data-action="scope-select"', {
+            type: "select",
+            label: "Scope",
+            // An empty value would show as "nothing selected".
+            options: [["*", "global"], ...this._availableScopes],
+            value: selScope || "*",
+          })}
+          ${iconButton("mdi:plus", "Add scope", 'data-action="scope-add"')}
+          ${field('class="scope-new-input" data-action="scope-new-input" hidden', { label: "New scope", placeholder: "#region" })}
+          ${iconButton("mdi:check", "Confirm", 'data-action="scope-new-confirm" hidden')}
         </div>`;
     }
 
     el.innerHTML = `
-      <button class="mobile-back" data-action="mobile-back" title="Back to chats" aria-label="Back to chats">‹</button>
+      ${iconButton("mdi:arrow-left", "Back to chats", 'class="mobile-back" data-action="mobile-back"')}
       <div class="chat-header-icon" style="${iconStyle(color)}">${esc(icon)}</div>
       <div class="chat-header-info">
         <div class="chat-header-name">${esc(name)}</div>
-        ${scopePickerHtml}
+        <div class="chat-header-sub">${esc(sub)}</div>
       </div>
-      <div class="chat-header-sub">${esc(sub)}</div>
+      ${scopeBtn}
       ${hopsBtn}
-      <div class="status-dot" title="Connected"></div>`;
+      <div class="status-dot" title="Connected"></div>
+      ${scopePickerHtml}`;
 
+    hydrate(el, this._hass);
     const backBtn = el.querySelector('[data-action="mobile-back"]');
     if (backBtn)
       backBtn.addEventListener("click", () => this._goBack());
@@ -5012,13 +4654,22 @@ class MeshcoreChatCard extends HTMLElement {
       hopsBtnEl.addEventListener("click", () => this._toggleHops());
 
     // Scope picker wiring (channel views only)
+    el.querySelector('[data-action="scope-toggle"]')?.addEventListener(
+      "click",
+      () => {
+        this._scopeOpenKey = this._scopeOpenKey === key ? null : key;
+        this._renderHeader();
+      },
+    );
     const scopeSel = el.querySelector('[data-action="scope-select"]');
     if (scopeSel) {
       scopeSel.addEventListener("change", () => {
         const v = scopeSel.value;
-        if (v) this._channelScopes[key] = v;
+        if (v && v !== "*") this._channelScopes[key] = v;
         else delete this._channelScopes[key];
         this._saveScopeState();
+        this._scopeOpenKey = null;
+        this._renderHeader();
         this._renderSidebarList();
       });
     }
@@ -5041,6 +4692,7 @@ class MeshcoreChatCard extends HTMLElement {
       this._addAvailableScope(v);
       this._channelScopes[key] = v;
       this._saveScopeState();
+      this._scopeOpenKey = null;
       this._renderHeader();
       this._renderSidebarList();
     };
@@ -5072,145 +4724,6 @@ class MeshcoreChatCard extends HTMLElement {
     else this.classList.add("hide-hops");
   }
 
-  _renderNodeMap(node) {
-    if (!this._hass?.states) return "";
-    const a = node.attrs || {};
-
-    // Collect neighbor SNR data from HA sensor entities.
-    // Entity pattern: sensor.meshcore_{repeater[:10]}_neighbor_{neighbor[:6]}
-    const repPrefix = node.pubkey_prefix.slice(0, 10).toLowerCase();
-    const neighbors = [];
-    for (const [id, st] of Object.entries(this._hass.states)) {
-      if (!id.startsWith(`sensor.meshcore_${repPrefix}_neighbor_`)) continue;
-      if (id.endsWith("_seen")) continue;
-      const snr = parseFloat(st.state);
-      if (isNaN(snr)) continue;
-      const neighborPk = st.attributes?.pubkey_prefix || "";
-      const match = neighborPk
-        ? this._discoveredNodes.find((n) =>
-            n.pubkey_prefix
-              .toLowerCase()
-              .startsWith(neighborPk.slice(0, 6).toLowerCase()),
-          )
-        : null;
-      neighbors.push({
-        pubkey: neighborPk,
-        name: st.attributes?.resolved_name || neighborPk.slice(0, 6) || "?",
-        snr,
-        lastSeen: st.attributes?.last_seen || "",
-        lat: match?.attrs?.adv_lat || null,
-        lon: match?.attrs?.adv_lon || null,
-      });
-    }
-
-    if (!neighbors.length) {
-      return `<div class="node-map-wrap"><div class="node-map-empty">No neighbor data.<br>Enable repeater neighbor tracking in integration settings.</div></div>`;
-    }
-
-    const W = 420,
-      H = 220,
-      PAD = 44;
-    const hasGps = a.adv_lat && a.adv_lon;
-    const allHaveGps = hasGps && neighbors.every((n) => n.lat && n.lon);
-
-    const snrColor = (snr) => {
-      if (snr >= 0) return "#4ade80";
-      if (snr >= -5) return "#a3e635";
-      if (snr >= -12) return "#facc15";
-      if (snr >= -20) return "#fb923c";
-      return "#f87171";
-    };
-
-    const pos = {};
-    if (allHaveGps) {
-      const lats = [a.adv_lat, ...neighbors.map((n) => n.lat)];
-      const lons = [a.adv_lon, ...neighbors.map((n) => n.lon)];
-      const minLat = Math.min(...lats),
-        maxLat = Math.max(...lats);
-      const minLon = Math.min(...lons),
-        maxLon = Math.max(...lons);
-      const dLat = maxLat - minLat || 0.002;
-      const dLon = maxLon - minLon || 0.002;
-      const cosLat = Math.cos(((minLat + maxLat) / 2) * (Math.PI / 180));
-      const scaleX = (W - 2 * PAD) / (dLon * cosLat);
-      const scaleY = (H - 2 * PAD) / dLat;
-      const scale = Math.min(scaleX, scaleY);
-      const offX = (W - dLon * cosLat * scale) / 2;
-      const offY = (H - dLat * scale) / 2;
-      pos["self"] = {
-        x: offX + (a.adv_lon - minLon) * cosLat * scale,
-        y: H - offY - (a.adv_lat - minLat) * scale,
-      };
-      neighbors.forEach((n, i) => {
-        pos[i] = {
-          x: offX + (n.lon - minLon) * cosLat * scale,
-          y: H - offY - (n.lat - minLat) * scale,
-        };
-      });
-    } else {
-      pos["self"] = { x: W / 2, y: H / 2 };
-      const R = Math.min(W, H) / 2 - PAD;
-      neighbors.forEach((n, i) => {
-        const angle = (2 * Math.PI * i) / neighbors.length - Math.PI / 2;
-        pos[i] = {
-          x: W / 2 + R * Math.cos(angle),
-          y: H / 2 + R * Math.sin(angle),
-        };
-      });
-    }
-
-    const lines = neighbors
-      .map((n, i) => {
-        const p1 = pos["self"],
-          p2 = pos[i];
-        const mx = (p1.x + p2.x) / 2,
-          my = (p1.y + p2.y) / 2;
-        const c = snrColor(n.snr);
-        const label = `${n.snr >= 0 ? "+" : ""}${n.snr.toFixed(0)} dB`;
-        return `<line x1="${p1.x.toFixed(1)}" y1="${p1.y.toFixed(1)}" x2="${p2.x.toFixed(1)}" y2="${p2.y.toFixed(1)}" stroke="${c}" stroke-width="1.5" opacity="0.6"/>
-<rect x="${(mx - 18).toFixed(1)}" y="${(my - 8).toFixed(1)}" width="36" height="15" rx="4" fill="var(--card-background-color,#1a1a2e)" opacity="0.88"/>
-<text x="${mx.toFixed(1)}" y="${(my + 4).toFixed(1)}" text-anchor="middle" font-size="10" fill="${c}" font-family="monospace">${esc(label)}</text>`;
-      })
-      .join("\n");
-
-    const neighborNodes = neighbors
-      .map((n, i) => {
-        const p = pos[i];
-        const c = snrColor(n.snr);
-        const label = n.name.length > 9 ? n.name.slice(0, 9) + "…" : n.name;
-        const subLabel = n.lastSeen ? n.lastSeen : "";
-        return `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="9" fill="var(--card-background-color,#1a1a2e)" stroke="${c}" stroke-width="2"/>
-<text x="${p.x.toFixed(1)}" y="${(p.y - 13).toFixed(1)}" text-anchor="middle" font-size="9" fill="var(--primary-text-color,#e0e0e0)" font-family="sans-serif">${esc(label)}</text>
-${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anchor="middle" font-size="8" fill="var(--text3,#888)" font-family="sans-serif">${esc(subLabel)}</text>` : ""}`;
-      })
-      .join("\n");
-
-    const sp = pos["self"];
-    const selfLabel =
-      node.name.length > 8 ? node.name.slice(0, 8) + "…" : node.name;
-    const selfNode = `<circle cx="${sp.x.toFixed(1)}" cy="${sp.y.toFixed(1)}" r="11" fill="var(--primary-color,#3b82f6)" opacity="0.9" stroke="var(--card-background-color,#1a1a2e)" stroke-width="2"/>
-<text x="${sp.x.toFixed(1)}" y="${(sp.y + 4).toFixed(1)}" text-anchor="middle" font-size="9" fill="#fff" font-weight="bold" font-family="sans-serif">${esc(selfLabel)}</text>`;
-
-    const mode = allHaveGps ? "geographic" : "schematic";
-    const legend = `<div class="node-map-legend">
-      <span><i style="background:#4ade80"></i>&ge;0 dB</span>
-      <span><i style="background:#facc15"></i>-12…-5</span>
-      <span><i style="background:#fb923c"></i>-20…-12</span>
-      <span><i style="background:#f87171"></i>&lt;-20 dB</span>
-      <span style="margin-left:auto;opacity:0.6">${esc(mode)}</span>
-    </div>`;
-
-    return `<div class="node-map-wrap">
-      <div class="node-map-title">Neighbors (${neighbors.length})</div>
-      <svg class="node-map-svg" viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg">
-        ${lines}
-        ${neighborNodes}
-        ${selfNode}
-      </svg>
-      ${legend}
-    </div>`;
-  }
-
   async _injectNodeHaMap(node) {
     if (!customElements.get("ha-map")) {
       try {
@@ -5239,6 +4752,74 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
     haMap.zoom = 13;
     slot.innerHTML = "";
     slot.appendChild(haMap);
+  }
+
+  // ── Trace ─────────────────────────────────────────────────────────
+  async _traceNode(pk) {
+    if (this._traces[pk]?.busy) return;
+    this._traces[pk] = { busy: true };
+    this._renderMessages();
+    const reasons = {
+      not_connected: "the companion is not connected",
+      contact_not_found: "the contact was not found",
+      contact_not_on_device: "the contact is not saved on the device",
+      path_discovery_timeout: "no route to the node was found",
+      path_discovery_failed: "the route discovery failed",
+      path_discovery_rejected: "the device refused the route discovery",
+      timeout: "the node did not answer in time",
+    };
+    try {
+      const resp = await this._callWithResponse("trace", {
+        pubkey_prefix: pk.toLowerCase(),
+      });
+      this._traces[pk] = resp?.trace
+        ? { trace: resp.trace }
+        : { error: reasons[resp?.error] || resp?.error || "no response" };
+    } catch (err) {
+      this._traces[pk] = { error: err?.message || String(err) };
+    }
+    if (this._activeKey === `node:${pk}` && this._pane === "nodes")
+      this._renderMessages();
+  }
+
+  // Name for a hop hash (a public-key prefix). Short hashes can match several
+  // nodes; then only the hash is certain.
+  _hopName(hash) {
+    const h = String(hash).toLowerCase();
+    const hits = this._discoveredNodes.filter((n) =>
+      n.pubkey_prefix.toLowerCase().startsWith(h),
+    );
+    if (hits.length === 1) return `${hits[0].name} (${h})`;
+    return hits.length ? `${h} (${hits.length} possible nodes)` : h;
+  }
+
+  _renderTrace(node) {
+    // Only contacts saved on the companion can be traced.
+    if (!node.added_to_node) return "";
+    const t = this._traces[node.pubkey_prefix] || {};
+    let result = "";
+    if (t.busy)
+      result = `<div class="help">Waiting for the reply. This can take up to 90 seconds when the route is unknown.</div>`;
+    else if (t.error)
+      result = `<div class="trace-error">Trace failed: ${esc(t.error)}</div>`;
+    else if (t.trace) {
+      const hops = (t.trace.path || [])
+        .map((h) => {
+          const snr =
+            typeof h.snr === "number" ? `${h.snr.toFixed(1)} dB` : "—";
+          return `<li><span>${esc(h.hash ? this._hopName(h.hash) : "This companion")}</span><span class="trace-snr">${snr}</span></li>`;
+        })
+        .join("");
+      const ms = t.trace.round_trip_ms;
+      result = `
+        <div class="help">${esc(t.trace.hops ?? "?")} hops there and back${typeof ms === "number" ? ` · ${(ms / 1000).toFixed(1)} s round trip` : ""}</div>
+        <ol class="trace-hops">${hops}</ol>`;
+    }
+    return `
+      <div class="trace">
+        ${button(t.busy ? "Tracing…" : "Trace route", 'data-action="trace"', { disabled: t.busy })}
+        ${result}
+      </div>`;
   }
 
   _renderMessages() {
@@ -5290,6 +4871,7 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
         ],
       ].filter(Boolean);
       const hasGps = !!(a.adv_lat && a.adv_lon);
+      const traceHtml = this._renderTrace(node);
       el.innerHTML = `
         <div class="node-detail">
           <h3>${esc(node.name)}</h3>
@@ -5300,7 +4882,11 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
                 `<div class="kv"><div class="k">${esc(k)}</div><div class="v">${esc(String(v))}</div></div>`,
             )
             .join("")}
+          ${traceHtml}
         </div>`;
+      el.querySelector('[data-action="trace"]')?.addEventListener("click", () =>
+        this._traceNode(node.pubkey_prefix),
+      );
       if (hasGps) this._injectNodeHaMap(node);
       return;
     }
@@ -5707,12 +5293,12 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
     const existingRb = this.shadowRoot.getElementById("reply-bar");
     if (existingRb) existingRb.remove();
 
-    el.innerHTML = `<div class="byte-counter"></div><textarea class="msg-input" placeholder="${reply ? `Mention @${esc(reply.sender || "user")}…` : "Type a message…"}" rows="1" data-bwignore></textarea><button class="send-btn" title="Send"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg></button>`;
+    el.innerHTML = `<div class="byte-counter"></div><textarea class="msg-input" placeholder="${reply ? `Mention @${esc(reply.sender || "user")}…` : "Type a message…"}" rows="1" data-bwignore></textarea>${iconButton("mdi:send", "Send", 'class="send-btn"')}`;
 
     if (reply) {
       el.insertAdjacentHTML(
         "beforebegin",
-        `<div class="reply-bar" id="reply-bar"><div class="reply-bar-inner"><span class="reply-bar-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 17 4 12 9 7"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/></svg></span><div class="reply-bar-text"><span class="who">@[${esc(reply.sender || "")}]</span><span class="what">${esc(reply.text || "(no preview)")}</span></div><button class="reply-bar-cancel" title="Cancel reply (Esc)" data-action="cancel-reply">×</button></div></div>`,
+        `<div class="reply-bar" id="reply-bar"><div class="reply-bar-inner"><span class="reply-bar-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 17 4 12 9 7"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/></svg></span><div class="reply-bar-text"><span class="who">@[${esc(reply.sender || "")}]</span><span class="what">${esc(reply.text || "(no preview)")}</span></div>${iconButton("mdi:close", "Cancel reply (Esc)", 'data-action="cancel-reply"')}</div></div>`,
       );
       const cancel = this.shadowRoot.querySelector(
         '[data-action="cancel-reply"]',
@@ -5948,23 +5534,18 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
     const lastSent = this._lastAdvertSent
       ? `Last sent ${relativeTime(this._lastAdvertSent)} ago`
       : "Not sent yet from this card";
-    const disabled = this._advertSending ? "disabled" : "";
     const popover = document.createElement("div");
     popover.className = "advert-popover";
     popover.innerHTML = `
       <h5>Send advertisement</h5>
-      <button data-mode="flood" ${disabled} title="Broadcast to the whole mesh — neighbours will re-broadcast">
-        <span>📡 Flood advert</span>
-        <span class="desc">Reaches every node via repeaters</span>
-      </button>
-      <button data-mode="zero-hop" ${disabled} title="One-hop only — only direct neighbours will see it">
-        <span>📍 Zero-hop advert</span>
-        <span class="desc">Only direct neighbours, no relay</span>
-      </button>
+      ${button("Flood advert", 'data-mode="flood"', { disabled: this._advertSending })}
+      <div class="desc">Reaches every node via repeaters</div>
+      ${button("Zero-hop advert", 'data-mode="zero-hop"', { disabled: this._advertSending })}
+      <div class="desc">Only direct neighbours, no relay</div>
       <div class="last-sent">${esc(lastSent)}</div>`;
     anchor.appendChild(popover);
 
-    popover.querySelectorAll("button").forEach((b) => {
+    popover.querySelectorAll("[data-mode]").forEach((b) => {
       b.addEventListener("click", (e) => {
         e.stopPropagation();
         const flood = b.dataset.mode === "flood";
@@ -6005,12 +5586,10 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
       await this._exec(cmd);
       this._lastAdvertSent = Date.now();
       this._toast(
-        flood ? "📡 Flood advert sent" : "📍 Zero-hop advert sent",
-        "ok",
-      );
+        flood ? "📡 Flood advert sent" : "📍 Zero-hop advert sent");
     } catch (err) {
       const msg = err?.message || err?.error || String(err) || "unknown error";
-      this._toast(`Advert failed: ${msg}`, "err");
+      this._toast(`Advert failed: ${msg}`);
       console.error("meshcore-chat-card: send_advert failed", err);
     } finally {
       this._advertSending = false;
@@ -6019,21 +5598,8 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
     }
   }
 
-  _toast(text, kind) {
-    const card = this.shadowRoot.querySelector(".card");
-    if (!card) return;
-    // Remove prior toast immediately so multiple sends don't stack.
-    const old = card.querySelector(".toast");
-    if (old) old.remove();
-    const t = document.createElement("div");
-    t.className = `toast ${kind || ""}`;
-    t.textContent = text;
-    card.appendChild(t);
-    setTimeout(() => {
-      try {
-        t.remove();
-      } catch (_) {}
-    }, 3200);
+  _toast(text) {
+    notify(this, text);
   }
 
   async _fetchDeviceSettings() {
@@ -6053,8 +5619,7 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
       attrPublicKey = null;
     let sensorFreq = null,
       sensorBw = null,
-      sensorSf = null,
-      sensorCr = null;
+      sensorSf = null;
     let sensorTx = null,
       sensorLat = null,
       sensorLon = null;
@@ -6082,7 +5647,6 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
             if (!sensorFreq && slug("frequency")) sensorFreq = n;
             if (!sensorBw && slug("bandwidth")) sensorBw = n;
             if (!sensorSf && slug("spreading_factor")) sensorSf = n;
-            if (!sensorCr && slug("coding_rate")) sensorCr = n;
             if (!sensorTx && slug("tx_power")) sensorTx = n;
             if (!sensorLat && slug("latitude")) sensorLat = n;
             if (!sensorLon && slug("longitude")) sensorLon = n;
@@ -6091,7 +5655,14 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
       }
     }
 
-    const [entriesR, devicesR] = await Promise.allSettled([
+    // Most settings have no sensor, so ask the companion itself. Only
+    // administrators may, and only the Device tab needs it.
+    const wantDevice =
+      this._isAdmin &&
+      this._pane === "settings" &&
+      this._settingsTab === "device";
+
+    const [entriesR, devicesR, deviceR] = await Promise.allSettled([
       this._hass.connection.sendMessagePromise({
         type: "config_entries/get",
         domain: "meshcore",
@@ -6099,7 +5670,11 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
       this._hass.connection.sendMessagePromise({
         type: "config/device_registry/list",
       }),
+      wantDevice ? this._readCompanionSettings() : null,
     ]);
+    const reported = (deviceR.status === "fulfilled" && deviceR.value) || {};
+    const pathHashMode =
+      this._companionSensor("companion_prefix")?.attributes?.path_hash_mode;
 
     // Connection type from config entries
     let connectionType = this._deviceSettings.connectionType;
@@ -6195,6 +5770,7 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
     })();
 
     this._deviceSettings = {
+      ...this._deviceSettings,
       loading: false,
       deviceName:
         regDeviceName ??
@@ -6208,23 +5784,14 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
       radioFreq: sensorFreq ?? this._deviceSettings.radioFreq,
       radioBw: sensorBw ?? this._deviceSettings.radioBw,
       radioSf: sensorSf ?? this._deviceSettings.radioSf,
-      radioCr: sensorCr ?? this._deviceSettings.radioCr,
       txPower: sensorTx ?? this._deviceSettings.txPower,
-      rxGain: this._deviceSettings.rxGain,
       lat: sensorLat ?? this._deviceSettings.lat,
       lon: sensorLon ?? this._deviceSettings.lon,
-      pathHashMode: this._deviceSettings.pathHashMode,
+      pathHashMode: pathHashMode ?? this._deviceSettings.pathHashMode,
+      ...reported,
     };
     if (this._pane === "settings" && this._settingsTab === "device")
       this._renderSettingsPanel();
-  }
-
-  _openSettings(tab) {
-    this._navigate({ pane: "settings", tab: tab || this._settingsTab });
-  }
-
-  _closeSettings() {
-    this._setPane("chats");
   }
 
   _commitSettings() {
@@ -6300,7 +5867,7 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
       this._settingsSavedAt = null;
       if (this._pane === "settings") this._renderSettingsPanel();
     }, 4000);
-    this._toast("✓ Settings saved", "ok");
+    this._toast("✓ Settings saved");
   }
 
   async _commitChannelsToDevice() {
@@ -6319,6 +5886,7 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
       unchanged: 0,
       errors: [],
       applied: [],
+      keys: [], // private channel keys to show: { idx, name, key, note }
     };
     let attempted = 0;
     for (const c of this._draftChannels) {
@@ -6347,25 +5915,34 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
       // matches — a row that's only in _discoveredChannels but missing from
       // get_channels is treated as needing apply (covers freshly-edited rows
       // that haven't propagated yet).
+      const typedKey = String(c.key || "").trim();
       const onDevice = (this._serviceChannels || []).find((x) => x.idx === idx);
-      if (onDevice && onDevice.name === name) {
+      if (!typedKey && onDevice && onDevice.name === name) {
         status.unchanged++;
         continue;
       }
       const existing = this._discoveredChannels.find((x) => x.idx === idx);
-      if (existing && existing.name === name && onDevice) {
+      if (!typedKey && existing && existing.name === name && onDevice) {
         // Already on device with the same name — nothing to do.
         status.unchanged++;
         continue;
       }
       attempted++;
       try {
-        const hash = await sha256Hex32(name);
-        // shlex.split parses the command in services.py; quote the name so
-        // channel names with spaces or shell metacharacters (#, $, etc.)
-        // round-trip cleanly. shlex respects double-quoted strings.
-        const safeName = `"${name.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
-        await this._exec(`set_channel ${idx} ${safeName} ${hash}`);
+        const isPrivate = (n) => !n.startsWith("#") && !isPublicName(n);
+        let secret,
+          note = "";
+        if (!typedKey && onDevice && isPrivate(onDevice.name) && isPrivate(name)) {
+          // Renaming a private channel: a new key would cut off its members.
+          secret = await this._readChannelKey(idx);
+          note = "kept its existing key";
+        } else {
+          const res = await channelKeyFor(name, typedKey);
+          secret = res.key;
+          if (res.generated) note = "new random key";
+        }
+        await this._exec(`set_channel ${idx} ${quoteArg(name)} ${secret}`);
+        if (note) status.keys.push({ idx, name, key: secret, note });
         status.ok++;
         status.applied.push({ idx, name });
       } catch (err) {
@@ -6431,9 +6008,14 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
     const d = this._draftSettings || {};
 
     const TABS = ["general", "device", "channels", "contacts", "about"];
-    const tabsHtml = `<div class="modal-tabs">
-      ${TABS.map((id) => `<button class="modal-tab${tab === id ? " active" : ""}" data-tab="${id}">${id.charAt(0).toUpperCase() + id.slice(1)}</button>`).join("")}
-    </div>`;
+    const tabsHtml = tabs(
+      TABS.map((id) => ({
+        id,
+        label: id.charAt(0).toUpperCase() + id.slice(1),
+      })),
+      tab,
+      "settings-tabs",
+    );
 
     let body = "";
     if (tab === "general") body = this._renderGeneralForm(d);
@@ -6451,20 +6033,18 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
         }
         ${
           tab === "channels"
-            ? `<button class="modal-btn secondary" data-action="apply-channels-device">Apply to device</button>`
+            ? button("Apply to device", 'data-action="apply-channels-device"')
             : ""
         }
         <div class="spacer"></div>
-        <button class="modal-btn primary" data-action="save-settings">Save</button>
+        ${button("Save", 'data-action="save-settings"', { kind: "primary" })}
       </div>`;
 
     root.innerHTML = `${tabsHtml}<div class="modal-body">${body}</div>${footerHtml}`;
 
     // Tab switching
-    root.querySelector(".modal-tabs").addEventListener("click", (e) => {
-      const btn = e.target.closest(".modal-tab");
-      if (!btn) return;
-      const newTab = btn.dataset.tab;
+    hydrate(root, this._hass);
+    onTab(root, (newTab) => {
       if (!newTab || newTab === this._settingsTab) return;
       this._captureFormDraft(root);
       if (newTab !== "channels") this._applyStatus = null;
@@ -6503,7 +6083,10 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
               const row = (this._draftChannels || []).find(
                 (r) => parseInt(r.idx, 10) === a.idx,
               );
-              if (row) row.name = a.name;
+              if (row) {
+                row.name = a.name;
+                row.key = "";
+              }
             }
             // Also seed any newly-discovered channels into the draft.
             for (const ch of this._discoveredChannels) {
@@ -6524,79 +6107,51 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
   }
 
   _renderGeneralForm(d) {
+    const text = (name, label, helper, value = d[name]) =>
+      field(`name="${name}"`, { label, helper, value });
+    const number = (name, label, min, max, value, helper, unit) =>
+      field(`name="${name}"`, { type: "number", label, helper, value, min, max, unit });
+    const toggle = (name, label, on) =>
+      field(`name="${name}"`, { type: "boolean", label, value: !!on });
     return `
       <div class="form" data-form="general">
         <div class="row">
-          <label>Device pubkey prefix
-            <input type="text" name="device_prefix" value="${esc(d.device_prefix || "")}" placeholder="auto-detected (6 hex)" maxlength="12" />
-            <div class="help">First 6 hex chars of your MeshCore pubkey. Auto-detected from entities.</div>
-          </label>
-          <label>Entry ID
-            <input type="text" name="entry_id" value="${esc(d.entry_id || "")}" placeholder="optional" />
-            <div class="help">Only needed with multiple MeshCore devices configured.</div>
-          </label>
+          ${text("device_prefix", "Device pubkey prefix", "First 6 hex characters of the public key. Auto-detected when empty.")}
+          ${text("entry_id", "Entry ID", "Only needed with multiple MeshCore devices configured.")}
         </div>
-        <hr/>
         <div class="row">
-          <label>Default tab
-            <select name="default_pane">
-              <option value="chats" ${d.default_pane !== "nodes" ? "selected" : ""}>Chats</option>
-              <option value="nodes" ${d.default_pane === "nodes" ? "selected" : ""}>Nodes</option>
-            </select>
-          </label>
-          <label>History (hours)
-            <input type="number" name="history_hours" min="1" max="720" value="${d.history_hours || 24}" />
-            <div class="help">How far back to load from logbook.</div>
-          </label>
-          <label>Max messages / chat
-            <input type="number" name="max_messages" min="20" max="2000" value="${d.max_messages || 200}" />
-          </label>
-          <label>Max message bytes
-            <input type="text" name="max_message_bytes" value="${esc(String(d.max_message_bytes ?? "auto"))}" placeholder="auto" />
-            <div class="help"><code>auto</code> or a number of UTF-8 bytes (e.g. 130). Auto = 160, minus your node name and 2 for channel messages.</div>
-          </label>
-          <label>Max repeater chips
-            <input type="number" name="max_repeaters" min="1" max="20" value="${d.max_repeaters ?? 4}" />
-            <div class="help">Repeater names shown below messages before +N overflow.</div>
-          </label>
+          ${field('name="default_pane"', {
+            type: "select",
+            label: "Default tab",
+            options: [
+              ["chats", "Chats"],
+              ["nodes", "Nodes"],
+            ],
+            value: d.default_pane === "nodes" ? "nodes" : "chats",
+          })}
+          ${number("history_hours", "History", 1, 720, d.history_hours || 24, "How far back to load from the logbook.", "h")}
         </div>
-        <label>Card height
-          <input type="text" name="height" value="${esc(d.height || "")}" placeholder="e.g. 700px, 80vh (default 600px)" />
-          <div class="help">Any CSS length: <code>800px</code> · <code>80vh</code> · <code>min(80vh,1000px)</code>. Empty = 600px.</div>
-        </label>
-        <label class="check">
-          <input type="checkbox" name="compact" ${d.compact ? "checked" : ""} />
-          <span>Compact row spacing</span>
-        </label>
-        <label class="check">
-          <input type="checkbox" name="show_hops" ${d.show_hops !== false ? "checked" : ""} />
-          <span>Show hops &amp; repeater info under messages</span>
-        </label>
-        <hr/>
-        <label>LiteScope
-          <div class="help">${
-            this._ls
-              ? `Connected to <a href="${esc(this._ls.url)}" target="_blank" rel="noopener noreferrer">${esc(this._ls.url)}</a>. Channel messages you send are looked up there to show how many observers heard them and over how many hops.`
-              : `Not connected. To show how far your channel messages travel, set the address of a <a href="https://github.com/RikoDEV/litescope" target="_blank" rel="noopener noreferrer">LiteScope</a> analyzer under Settings → Devices &amp; Services → MeshCore Companion Cards → Configure.`
-          }</div>
-        </label>
-        <label class="check">
-          <input type="checkbox" name="litescope_auto_resend" ${d.litescope_auto_resend ? "checked" : ""} />
-          <span>Resend a channel message that was not heard, or did not travel far enough</span>
-        </label>
         <div class="row">
-          <label>Minimum hops
-            <input type="number" name="litescope_min_hops" min="0" max="10" value="${d.litescope_min_hops ?? 1}" />
-            <div class="help">Resend when the longest path is shorter than this. 0 = only when not seen at all.</div>
-          </label>
-          <label>Wait before resending (seconds)
-            <input type="number" name="litescope_resend_delay" min="20" max="600" value="${d.litescope_resend_delay || 60}" />
-            <div class="help">Also the pause between two resends. 20 to 600.</div>
-          </label>
-          <label>Resends at most
-            <input type="number" name="litescope_max_resends" min="1" max="3" value="${d.litescope_max_resends || 1}" />
-            <div class="help">1 to 3. Each resend is a new message on air.</div>
-          </label>
+          ${number("max_messages", "Max messages per chat", 20, 2000, d.max_messages || 200)}
+          ${number("max_repeaters", "Max repeater chips", 1, 20, d.max_repeaters ?? 4, "Repeater names shown below a message before +N.")}
+        </div>
+        <div class="row">
+          ${text("max_message_bytes", "Max message bytes", "auto, or a number of UTF-8 bytes. Auto is 160, minus your node name and 2 for channel messages.", d.max_message_bytes ?? "auto")}
+          ${text("height", "Card height", "Any CSS length, e.g. 700px or 80vh. Empty is 600px.")}
+        </div>
+        ${toggle("compact", "Compact row spacing", d.compact)}
+        ${toggle("show_hops", "Show hops and repeater info under messages", d.show_hops !== false)}
+        <h3>LiteScope</h3>
+        <div class="help">${
+          this._ls
+            ? `Connected to <a href="${esc(this._ls.url)}" target="_blank" rel="noopener noreferrer">${esc(this._ls.url)}</a>. Channel messages you send are looked up there to show how many observers heard them and over how many hops.`
+            : `Not connected. To show how far your channel messages travel, set the address of a <a href="https://github.com/RikoDEV/litescope" target="_blank" rel="noopener noreferrer">LiteScope</a> analyzer under Settings → Devices &amp; Services → MeshCore Companion Cards → Configure.`
+        }</div>
+        ${toggle("litescope_auto_resend", "Resend a channel message that was not heard, or did not travel far enough", d.litescope_auto_resend)}
+        <div class="row">
+          ${number("litescope_min_hops", "Minimum hops", 0, 10, d.litescope_min_hops ?? 1, "Resend when the longest path is shorter. 0: only when not seen at all.")}
+          ${number("litescope_resend_delay", "Wait before resending", 20, 600, d.litescope_resend_delay || 60, "Also the pause between two resends.", "s")}
+          ${number("litescope_max_resends", "Resends at most", 1, 3, d.litescope_max_resends || 1, "Each resend is a new message on air.")}
         </div>
       </div>`;
   }
@@ -6634,16 +6189,28 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
         ]
           .filter(Boolean)
           .join(" ");
-        const idxTitle = idxInvalid ? "Index must be 0..255" : "";
-        const nameTitle = nameInvalid ? "Name is required (e.g. #meteo)" : "";
+        // Keys can only be read back for channels that exist on the device.
+        const canShowKey =
+          this._isAdmin &&
+          nameStr &&
+          !nameStr.startsWith("#") &&
+          !isPublicName(nameStr) &&
+          !!this._serviceChannels?.find(
+            (sc) => sc.idx === idxNum && sc.name === nameStr,
+          );
         return `
-      <div class="item ${cls}" data-row="${i}">
-        <input type="number" min="0" max="255" name="idx" value="${c.idx ?? ""}" placeholder="idx"
-               class="${idxInvalid ? "field-invalid" : ""}" title="${esc(idxTitle)}" />
-        <input type="text" name="name" value="${esc(c.name || "")}" placeholder="#channel-name" maxlength="32"
-               class="${nameInvalid ? "field-invalid" : ""}" title="${esc(nameTitle)}" />
-        ${stale ? `<span class="stale-pill" title="Not present on the device">stale</span>` : ""}
-        <button class="remove" data-remove="${i}" title="Remove from list">×</button>
+      <div class="item channel ${cls}" data-row="${i}">
+        ${field('name="idx"', { type: "number", min: 0, max: 255, label: "Index", value: c.idx, helper: idxInvalid ? "0–255" : undefined })}
+        ${field('name="name"', { label: "Name", placeholder: "#channel-name", value: c.name, helper: nameInvalid ? "Required" : undefined })}
+        ${field('name="key"', { label: "Key (private channels)", value: c.key })}
+        ${
+          stale
+            ? `<span class="stale-pill" title="Not present on the device">stale</span>`
+            : canShowKey
+              ? button("Show key", `data-action="show-channel-key" data-idx="${idxNum}"`, { kind: "plain" })
+              : "<span></span>"
+        }
+        ${iconButton("mdi:delete", "Remove from list", `class="remove" data-remove="${i}"`)}
       </div>`;
       })
       .join("");
@@ -6663,9 +6230,9 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
         if (!m) continue;
         const idx = parseInt(m[1], 10);
         if (liveIdxSet.has(idx)) continue;
-        const fn = this._hass.states[id]?.attributes?.friendly_name || "";
         const name =
-          fn.replace(/\s*Messages\s*$/i, "").trim() || `Channel ${idx}`;
+          this._chatNameFromEntity(id, this._hass.states[id]) ||
+          `Channel ${idx}`;
         orphans.push({ idx, name, entity_id: id });
       }
       orphans.sort((a, b) => a.idx - b.idx);
@@ -6679,8 +6246,8 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
               <span class="orphan-meta">idx ${o.idx} · ${esc(o.entity_id)}</span>
             </div>
             <div class="orphan-actions">
-              <button data-action="hide-orphan" data-key="ch:${o.idx}" title="Hide from this card only">Hide</button>
-              <button class="danger" data-action="delete-orphan" data-entity="${esc(o.entity_id)}" data-key="ch:${o.idx}" title="Permanently remove the entity from Home Assistant">Delete entity</button>
+              ${button("Hide", `data-action="hide-orphan" data-key="ch:${o.idx}"`, { kind: "plain" })}
+              ${button("Delete entity", `data-action="delete-orphan" data-entity="${esc(o.entity_id)}" data-key="ch:${o.idx}"`, { kind: "danger" })}
             </div>
           </div>`,
           )
@@ -6705,7 +6272,7 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
     const s = this._applyStatus;
     if (s) {
       const totalProblems = (s.fail || 0) + (s.invalid || 0);
-      const cls = totalProblems > 0 ? (s.ok > 0 ? "warn" : "err") : "ok";
+      const cls = totalProblems > 0 ? (s.ok > 0 ? "warning" : "error") : "success";
       const heading =
         totalProblems > 0
           ? s.ok > 0
@@ -6717,7 +6284,11 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
       const errList = s.errors?.length
         ? `<ul>${s.errors.map((e) => `<li>${esc(e)}</li>`).join("")}</ul>`
         : "";
-      banner = `<div class="apply-banner ${cls}"><b>${esc(heading)}</b>${errList}</div>`;
+      const keyList = s.keys?.length
+        ? `<ul>${s.keys.map((k) => `<li>${esc(k.name)} (${esc(k.note)}): <code class="channel-key">${esc(k.key)}</code></li>`).join("")}</ul>
+           <div class="help">Anyone with the name and key can read the channel. Share them over a secure channel.</div>`
+        : "";
+      banner = alertBox(cls, `${esc(heading)}${errList}${keyList}`);
     }
 
     return `
@@ -6726,62 +6297,177 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
         <div class="help">
           Add or rename channels. <b>Save</b> stores the layout in this card.
           <b>Apply to device</b> additionally runs
-          <code>set_channel &lt;idx&gt; "&lt;name&gt;" &lt;sha256(name)[:32]&gt;</code>
+          <code>set_channel &lt;idx&gt; "&lt;name&gt;" &lt;key&gt;</code>
           on your MeshCore radio (via the <code>meshcore.execute_command</code> service)
           so the channel is created/renamed there too. Make sure the device is
           connected — failures are reported above.
         </div>
+        <div class="help">
+          <b>#hashtag</b> channels take their key from the name, so anyone can
+          join them. Other names are private: enter the 32-character key to join
+          one, or leave it empty to create one with a random key.
+        </div>
         <div class="list-editor" data-list="channels">
           ${items || `<div class="empty">No channels — click below to add one.</div>`}
-          <button type="button" class="add-item" data-action="add-channel-row">+ Add channel</button>
+          ${button("Add channel", 'class="add-item" data-action="add-channel-row"')}
         </div>
         ${cleanupSection}
       </div>`;
   }
 
+  _contactRow(c, onDevice) {
+    const initials = (c.name[0] || "?").toUpperCase();
+    const colour = colorForName(c.name);
+    const pk = esc(c.pubkey_prefix || c.pubkey);
+    const heard = c.heard
+      ? `heard ${relativeTime(c.heard * 1000)} ago`
+      : "last heard unknown";
+    const btn = onDevice
+      ? button("Remove", `data-action="remove-contact-device" data-pk="${pk}"`, { kind: "danger" })
+      : button("Add", `data-action="add-contact-device" data-pk="${pk}"`) +
+        button("Forget", `data-action="forget-contact" data-pk="${pk}"`, { kind: "danger" });
+    return `<div class="contact-row">
+      <div class="contact-avatar" style="${iconStyle(colour)}">${esc(initials)}</div>
+      <div class="contact-info">
+        <div class="contact-name">${esc(c.name)}</div>
+        <div class="contact-meta">${esc(this._nodeTypeLabel(c.type))} · <code>${esc((c.pubkey || c.pubkey_prefix).slice(0, 12))}</code> · ${heard}</div>
+      </div>${btn}</div>`;
+  }
+
+  // There can be thousands of contacts, and a row with its buttons is costly,
+  // so rows are added as the list is scrolled.
+  _mountContactLists(root) {
+    this._contactObserver?.disconnect();
+    const observer = (this._contactObserver = new IntersectionObserver(
+      (entries) => {
+        for (const e of entries) if (e.isIntersecting) e.target._more();
+      },
+    ));
+    const places = (this._contactPlaces ||= {});
+    root.querySelectorAll("[data-contacts]").forEach((list) => {
+      const kind = list.dataset.contacts;
+      const end = document.createElement("div");
+      end.className = "contact-list-end";
+      let items = [];
+      let count = 0;
+      end._more = (upTo = count + 30) => {
+        end.insertAdjacentHTML(
+          "beforebegin",
+          items
+            .slice(count, upTo)
+            .map((c) => this._contactRow(c, kind === "device"))
+            .join(""),
+        );
+        count = Math.min(items.length, Math.max(count, upTo));
+        // Observing anew reports again if the end is still in view.
+        observer.unobserve(end);
+        if (count < items.length) observer.observe(end);
+      };
+      list._fill = (upTo = 30) => {
+        const q = (this._contactSearch || "").trim().toLowerCase();
+        items = (this._serviceContacts || []).filter(
+          (c) =>
+            c.added_to_node === (kind === "device") &&
+            (!q || c.name.toLowerCase().includes(q) || c.pubkey.startsWith(q)),
+        );
+        count = 0;
+        list.replaceChildren(end);
+        end._more(upTo);
+        if (!items.length)
+          list.insertAdjacentHTML(
+            "afterbegin",
+            `<div class="empty-list">No contact matches.</div>`,
+          );
+      };
+      // A refresh rebuilds the panel; stay where the user was.
+      const place = places[kind];
+      list._fill(place?.count);
+      if (place) list.scrollTop = place.top;
+      list.addEventListener("scroll", () => {
+        places[kind] = { count, top: list.scrollTop };
+      });
+      list.addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-pk]");
+        if (btn) this._contactAction(btn);
+      });
+    });
+    root.querySelector("#contact-search")?.addEventListener("input", (e) => {
+      this._contactSearch = e.target.value;
+      this._contactPlaces = {};
+      root.querySelectorAll("[data-contacts]").forEach((l) => l._fill());
+    });
+  }
+
+  async _contactAction(btn) {
+    const { pk, action } = btn.dataset;
+    const id = pk.slice(0, 12);
+    if (action === "forget-contact") {
+      btn.disabled = true;
+      this._forgetContacts(
+        "remove_discovered_contact",
+        { pubkey_prefix: pk.toLowerCase() },
+        `Forgot contact ${id}.`,
+      );
+      return;
+    }
+    const adding = action === "add-contact-device";
+    if (
+      !adding &&
+      !confirm(
+        `Remove contact ${id} from the device?\n\nThis removes it from the radio's saved contact list. Discovered advert data is preserved — you can re-add it later if the contact still beacons.`,
+      )
+    )
+      return;
+    btn.disabled = true;
+    btn.textContent = adding ? "Adding…" : "Removing…";
+    const res = adding
+      ? await this._addContactToDevice(pk)
+      : await this._removeContactFromDevice(pk);
+    this._contactStatus = res.ok
+      ? {
+          cls: "ok",
+          text: adding
+            ? `Added contact ${id} to the device.`
+            : `Removed contact ${id} from the device.`,
+        }
+      : {
+          cls: "err",
+          text: `Failed to ${adding ? "add" : "remove"} ${id}: ${res.error}`,
+        };
+    this._toast(this._contactStatus.text);
+    this._renderSettingsPanel();
+  }
+
   _renderContactsEditor() {
     const haveLive = Array.isArray(this._serviceContacts);
     const live = this._serviceContacts || [];
-    const onDevice = live
-      .filter((c) => c.added_to_node)
-      .slice()
-      .sort((a, b) => a.name.localeCompare(b.name));
-    const discovered = live
-      .filter((c) => !c.added_to_node)
-      .slice()
-      .sort((a, b) => a.name.localeCompare(b.name));
+    const onDevice = live.filter((c) => c.added_to_node);
+    const discovered = live.filter((c) => !c.added_to_node);
 
     const banner = this._contactStatus
-      ? `<div class="apply-banner ${this._contactStatus.cls || "ok"}"><b>${esc(this._contactStatus.text)}</b></div>`
+      ? alertBox(
+          this._contactStatus.cls === "err" ? "error" : "success",
+          esc(this._contactStatus.text),
+        )
       : "";
 
-    const contactRow = (c, onDevice) => {
-      const initials = (c.name[0] || "?").toUpperCase();
-      const colour = colorForName(c.name);
-      const pk = esc(c.pubkey_prefix || c.pubkey);
-      const extraMeta = onDevice
-        ? ""
-        : ` · ${esc(c.last_advert ? `seen ${relativeTime(c.last_advert * 1000)} ago` : "never seen")}`;
-      const btn = onDevice
-        ? `<button class="contact-action danger" data-action="remove-contact-device" data-pk="${pk}">Remove</button>`
-        : `<button class="contact-action accent" data-action="add-contact-device" data-pk="${pk}">Add</button>`;
-      return `<div class="contact-row">
-        <div class="contact-avatar" style="${iconStyle(colour)}">${esc(initials)}</div>
-        <div class="contact-info">
-          <div class="contact-name">${esc(c.name)}</div>
-          <div class="contact-meta">${esc(this._nodeTypeLabel(c.type))} · <code>${esc((c.pubkey || c.pubkey_prefix).slice(0, 12))}</code>${extraMeta}</div>
-        </div>${btn}</div>`;
-    };
-
+    const pruneRow = (kind, count) =>
+      count && this._isAdmin
+        ? `<div class="contact-cleanup">
+            ${field(`data-prune-days="${kind}"`, { type: "number", min: 1, max: 3650, value: this._pruneDays[kind], label: "Not heard for", unit: "days" })}
+            ${button(this._pruneLabel(kind), `data-prune="${kind}"`, { kind: "danger" })}
+          </div>`
+        : "";
     const deviceSection = `
       <div class="contact-section">
         <div class="section-head">
           <span>On device (${onDevice.length})</span>
-          <button class="link-btn" data-action="refresh-contacts" title="Re-pull live list from meshcore.get_contacts">Refresh</button>
+          ${button("Refresh", 'data-action="refresh-contacts"', { kind: "plain" })}
         </div>
+        ${pruneRow("device", onDevice.length)}
         ${
           onDevice.length
-            ? `<div class="contact-list">${onDevice.map((c) => contactRow(c, true)).join("")}</div>`
+            ? `<div class="contact-list" data-contacts="device"></div>`
             : `<div class="empty-list" style="padding:14px">${haveLive ? "No contacts saved on this device yet." : "Loading…"}</div>`
         }
       </div>`;
@@ -6790,11 +6476,12 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
       <div class="contact-section">
         <div class="section-head">
           <span>Discovered (${discovered.length})</span>
-          <span class="help" style="font-size:10px">Heard via advertisements but not saved.</span>
+          <span class="help">Heard via advertisements but not saved.</span>
         </div>
+        ${pruneRow("discovered", discovered.length)}
         ${
           discovered.length
-            ? `<div class="contact-list">${discovered.map((c) => contactRow(c, false)).join("")}</div>`
+            ? `<div class="contact-list" data-contacts="discovered"></div>`
             : `<div class="empty-list" style="padding:14px">No discovered contacts ${haveLive ? "" : "yet"}.</div>`
         }
       </div>`;
@@ -6803,9 +6490,9 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
       .map(
         (c, i) => `
       <div class="item contact" data-row="${i}">
-        <input type="text" name="pubkey_prefix" value="${esc(c.pubkey_prefix || "")}" placeholder="pubkey prefix" maxlength="64" />
-        <input type="text" name="name" value="${esc(c.name || "")}" placeholder="display name override" />
-        <button class="remove" data-remove="${i}" title="Remove">×</button>
+        ${field('name="pubkey_prefix"', { label: "Public key prefix", value: c.pubkey_prefix })}
+        ${field('name="name"', { label: "Display name", value: c.name })}
+        ${iconButton("mdi:delete", "Remove", `class="remove" data-remove="${i}"`)}
       </div>`,
       )
       .join("");
@@ -6813,6 +6500,11 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
     return `
       <div class="form" data-form="contacts">
         ${banner}
+        ${
+          live.length > 20
+            ? field('id="contact-search"', { type: "search", label: "Search by name or public key", value: this._contactSearch })
+            : ""
+        }
         ${deviceSection}
         ${discoveredSection}
         <hr/>
@@ -6823,7 +6515,7 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
         </div>
         <div class="list-editor" data-list="contacts">
           ${pinItems || `<div class="empty">No pinned overrides.</div>`}
-          <button type="button" class="add-item" data-action="add-contact-row">+ Add pin</button>
+          ${button("Add pin", 'class="add-item" data-action="add-contact-row"')}
         </div>
       </div>`;
   }
@@ -6831,7 +6523,39 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
   _renderDevicePane() {
     const ds = this._deviceSettings;
     const loading = ds.loading;
-    const dis = loading ? " disabled" : "";
+    const disabled = loading;
+    const apply = (attrs) => button("Apply", attrs, { disabled });
+    const num = (id, label, value, min, max, unit) =>
+      field(`id="${id}"`, { type: "number", label, value, min, max, unit, disabled });
+
+    const selects = (section) =>
+      DEVICE_SELECTS.filter((d) => d.section === section && ds[d.key] != null)
+        .map((d) => {
+          const options = [
+            ...(d.options || [
+              ["on", "On"],
+              ["off", "Off"],
+            ]),
+          ];
+          // Keep a value this card doesn't know instead of showing another one.
+          if (!options.some(([v]) => v === ds[d.key]))
+            options.push([ds[d.key], String(ds[d.key])]);
+          return `
+        <div class="dvc-field">
+          <div class="dvc-row">
+            ${field(`data-dev-select="${d.key}"`, { type: "select", label: d.label, options, value: ds[d.key], disabled })}
+            ${apply(`data-dev-apply="${d.key}"`)}
+          </div>
+          ${d.help ? `<div class="help">${esc(d.help)}</div>` : ""}
+        </div>`;
+        })
+        .join("");
+    const section = (title, body) => `
+      <div class="device-section">
+        <div class="device-section-hdr">
+          <span class="device-section-title">${title}</span>
+        </div>${body}
+      </div>`;
 
     // ── Info section ─────────────────────────────────────────────────────────
     const infoRows = [
@@ -6857,16 +6581,14 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
       <div class="device-section">
         <div class="device-section-hdr">
           <span class="device-section-title">Device info</span>
-          <button class="link-btn" id="device-refresh-btn"${dis}>↺ Refresh</button>
+          ${button("Refresh", 'id="device-refresh-btn"', { kind: "plain", disabled })}
         </div>
         <div class="dvc-field">
           <div class="dvc-row">
-            <label>Device name
-              <input type="text" id="device-name-input" value="${esc(ds.deviceName ?? "")}" placeholder="e.g. MyRepeater"${dis} />
-            </label>
-            <button class="settings-action-btn" id="device-name-apply"${dis}>Apply</button>
+            ${field('id="device-name-input"', { label: "Device name", value: ds.deviceName, disabled })}
+            ${apply('id="device-name-apply"')}
           </div>
-          <div class="help">Name broadcast in mesh adverts. Max 32 chars.</div>
+          <div class="help">Name broadcast in mesh adverts. Max ${MC_MAX_NAME_BYTES} bytes; emoji and accented letters take more than one.</div>
         </div>
         <div class="device-info-grid">${infoRows}</div>
       </div>`;
@@ -6878,34 +6600,36 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
           <span class="device-section-title">Radio</span>
         </div>
         <div class="radio-group">
-          <label>Freq (MHz)<input type="number" id="radio-freq" step="0.001" value="${ds.radioFreq ?? ""}" placeholder="MHz"${dis} style="width:100px" /></label>
-          <label>BW (kHz)<input type="number" id="radio-bw" step="0.1" value="${ds.radioBw ?? ""}" placeholder="kHz"${dis} style="width:90px" /></label>
-          <label>SF<input type="number" id="radio-sf" min="5" max="12" value="${ds.radioSf ?? ""}"${dis} style="width:70px" /></label>
-          <label>CR<input type="number" id="radio-cr" min="5" max="8" value="${ds.radioCr ?? ""}"${dis} style="width:70px" /></label>
-          <button class="settings-action-btn" id="radio-apply"${dis}>Apply</button>
+          ${num("radio-freq", "Frequency", ds.radioFreq, 150, 2500, "MHz")}
+          ${num("radio-bw", "Bandwidth", ds.radioBw, 7, 500, "kHz")}
+          ${num("radio-sf", "Spreading factor", ds.radioSf, 5, 12)}
+          ${num("radio-cr", "Coding rate", ds.radioCr, 5, 8)}
+          ${
+            ds.repeat != null
+              ? field('id="radio-repeat"', { type: "select", label: "Repeat", options: [[0, "Off"], [1, "On"]], value: ds.repeat ? 1 : 0, disabled })
+              : ""
+          }
+          ${apply('id="radio-apply"')}
         </div>
-        <div class="help">freq MHz · bandwidth kHz · spreading factor 5–12 · coding rate 5–8. Default: 869.525, 250, 11, 5. Requires reboot.</div>
+        <div class="help">Applies at once: a wrong value cuts the companion off from the mesh.${ds.repeat != null ? " Repeat relays other nodes’ packets; the firmware allows it only on certain frequencies." : ""}</div>
         <div class="dvc-field">
           <div class="dvc-row">
-            <label>TX power (dBm)
-              <input type="number" id="tx-power" min="1" max="22" value="${ds.txPower ?? ""}" placeholder="1–22 dBm"${dis} />
-            </label>
-            <button class="settings-action-btn" id="tx-power-apply"${dis}>Apply</button>
+            ${num("tx-power", "TX power", ds.txPower, 0, ds.maxTxPower ?? 22, "dBm")}
+            ${apply('id="tx-power-apply"')}
           </div>
           <div class="help">LoRa chip TX power. Check your hardware docs.</div>
         </div>
-        <div class="dvc-field">
-          <div class="dvc-row">
-            <label>RX boost gain
-              <select id="rx-gain-select"${dis}>
-                <option value="on"  ${ds.rxGain === "on" ? "selected" : ""}>on</option>
-                <option value="off" ${ds.rxGain !== "on" ? "selected" : ""}>off</option>
-              </select>
-            </label>
-            <button class="settings-action-btn" id="rx-gain-apply"${dis}>Apply</button>
-          </div>
-          <div class="help">Boosted receive gain (SX1262/SX1268 only).</div>
+        ${
+          ds.airtimeFactor != null && ds.rxDelay != null
+            ? `<div class="radio-group">
+          ${num("tuning-duty", "Duty cycle", +(100000 / (1000 + ds.airtimeFactor)).toFixed(1), 1, 100, "%")}
+          ${num("tuning-rxdelay", "RX delay base", ds.rxDelay / 1000, 0, 20)}
+          ${apply('id="tuning-apply"')}
         </div>
+        <div class="help">Duty cycle limits the share of time spent transmitting; local law may set a maximum. RX delay is experimental, 0 turns it off.</div>`
+            : ""
+        }
+        ${selects("radio")}
       </div>`;
 
     // ── Location section ─────────────────────────────────────────────────────
@@ -6915,33 +6639,75 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
           <span class="device-section-title">Location</span>
         </div>
         <div class="radio-group">
-          <label>Latitude<input type="number" id="loc-lat" step="0.000001" value="${ds.lat ?? ""}" placeholder="lat°"${dis} style="width:130px" /></label>
-          <label>Longitude<input type="number" id="loc-lon" step="0.000001" value="${ds.lon ?? ""}" placeholder="lon°"${dis} style="width:130px" /></label>
-          <button class="settings-action-btn" id="loc-apply"${dis}>Apply</button>
+          ${num("loc-lat", "Latitude", ds.lat, -90, 90, "°")}
+          ${num("loc-lon", "Longitude", ds.lon, -180, 180, "°")}
+          ${apply('id="loc-apply"')}
         </div>
-        <div class="help">Decimal degrees. Used in mesh adverts and node map. Set to 0,0 to clear.</div>
+        <div class="help">Decimal degrees. Used in mesh adverts and node map. Set to 0,0 to clear.</div>${selects("location")}
       </div>`;
 
     // ── Mesh section ─────────────────────────────────────────────────────────
-    const meshSection = `
-      <div class="device-section">
-        <div class="device-section-hdr">
-          <span class="device-section-title">Mesh</span>
+    const autoAddBody =
+      ds.autoAdd != null
+        ? `
+        <div class="auto-add">${AUTO_ADD_BITS.map(
+          ([bit, label]) =>
+            field(`data-autoadd-bit="${bit}"`, { type: "boolean", label, value: !!(ds.autoAdd & bit), disabled }),
+        ).join("")}</div>
+        <div class="radio-group">
+          ${
+            ds.autoAddHops != null
+              ? num("autoadd-hops", "Hop limit", ds.autoAddHops, 0, 64)
+              : ""
+          }
+          ${apply('id="autoadd-apply"')}
         </div>
+        <div class="help">Which nodes the companion saves by itself when it hears their advert.${ds.autoAddHops != null ? " Hop limit: 0 is no limit, 1 is direct only, N allows up to N−1 hops." : ""}</div>`
+        : "";
+    const varsBody = Object.entries(ds.customVars || {})
+      .map(
+        ([k, v]) => `
         <div class="dvc-field">
           <div class="dvc-row">
-            <label>Path hash mode
-              <select id="path-hash-mode-select"${dis}>
-                <option value="0" ${(ds.pathHashMode ?? 0) === 0 ? "selected" : ""}>0 — 1 byte, 256 IDs (default)</option>
-                <option value="1" ${ds.pathHashMode === 1 ? "selected" : ""}>1 — 2 bytes, 65 536 IDs (fw ≥ 1.14)</option>
-                <option value="2" ${ds.pathHashMode === 2 ? "selected" : ""}>2 — 3 bytes, 16 M IDs (fw ≥ 1.14)</option>
-              </select>
-            </label>
-            <button class="settings-action-btn" id="path-hash-mode-apply"${dis}>Apply</button>
+            ${field(`data-custom-var="${esc(k)}"`, { label: k, value: v, disabled })}
+            ${apply(`data-custom-var-apply="${esc(k)}"`)}
           </div>
-          <div class="help">Hash size in advert broadcasts. Modes 1–2 require fw ≥ 1.14 on all repeaters.</div>
+        </div>`,
+      )
+      .join("");
+    const telemetryBody = selects("telemetry");
+    const meshBody = selects("mesh");
+    const meshSection = [
+      meshBody && section("Mesh", meshBody),
+      autoAddBody && section("Auto-add contacts", autoAddBody),
+      telemetryBody && section("Who may read telemetry", telemetryBody),
+      varsBody && section("Board and sensor settings", varsBody),
+    ]
+      .filter(Boolean)
+      .join("");
+
+    // ── Traffic budget (only under the Governed traffic policy) ───────────────
+    const budget = this._companionSensor("rate_limiter_tokens")?.attributes || {};
+    const lanes = [
+      ["Messages", "messages"],
+      ["Direct requests", "direct"],
+      ["Flood requests", "flood"],
+    ].filter(([, k]) => typeof budget[`${k}_credits`] === "number");
+    const budgetSection = lanes.length
+      ? `
+      <div class="device-section">
+        <div class="device-section-hdr">
+          <span class="device-section-title">Mesh traffic budget</span>
         </div>
-      </div>`;
+        <div class="device-info-grid">${lanes
+          .map(([label, k]) => {
+            const next = Date.parse(budget[`${k}_next_eligible`] || "");
+            return `<div class="kv"><div class="k">${label}</div><div class="v">${esc(Math.floor(budget[`${k}_credits`] * 100) / 100)} / ${esc(budget[`${k}_capacity`] ?? "?")}${next > Date.now() ? ` · next credit at ${esc(formatTime(next))}` : ""}</div></div>`;
+          })
+          .join("")}</div>
+        <div class="help">Credits left under the Governed traffic policy. Sending a message or a mesh command uses them.</div>
+      </div>`
+      : "";
 
     // ── Actions section ──────────────────────────────────────────────────────
     const actionsSection = `
@@ -6950,14 +6716,16 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
           <span class="device-section-title">Actions</span>
         </div>
         <div class="form-row-actions">
-          <button class="settings-action-btn" id="time-sync-btn">⏱ Sync device time</button>
+          ${button("Sync device time", 'id="time-sync-btn"', { disabled })}
+          ${button("Reboot companion", 'id="device-reboot-btn"', { kind: "danger", disabled })}
           <div class="help" id="time-sync-status"></div>
         </div>
       </div>`;
 
     return `<div class="form device-pane">
       ${loading ? `<div class="device-loading">Loading device settings…</div>` : ""}
-      ${infoSection}${radioSection}${locationSection}${meshSection}${actionsSection}
+      ${this._isAdmin ? "" : `<div class="help">Only a Home Assistant administrator can read all settings or change them.</div>`}
+      ${infoSection}${radioSection}${locationSection}${meshSection}${budgetSection}${actionsSection}
     </div>`;
   }
 
@@ -7045,6 +6813,8 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
       this._draftChannels = Array.from(rows).map((r) => ({
         idx: r.querySelector('[name="idx"]')?.value,
         name: r.querySelector('[name="name"]')?.value,
+        // Only for "Apply to device"; _commitSettings never stores it.
+        key: r.querySelector('[name="key"]')?.value,
       }));
     }
     const ctList = root.querySelector('[data-list="contacts"]');
@@ -7061,7 +6831,7 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
     // Live-capture every field edit so navigation buttons don't drop typed input.
     root
       .querySelectorAll(
-        ".modal-body input, .modal-body ha-checkbox, .modal-body select",
+        ".modal-body ha-selector",
       )
       .forEach((el) => {
         el.addEventListener("input", () => this._captureFormDraft(root));
@@ -7108,6 +6878,30 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
         ];
         this._renderSettingsPanel();
       });
+
+    root.querySelectorAll('[data-action="show-channel-key"]').forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        this._captureFormDraft(root);
+        const idx = parseInt(btn.dataset.idx, 10);
+        const name = this._serviceChannels?.find((c) => c.idx === idx)?.name;
+        btn.disabled = true;
+        try {
+          const key = await this._readChannelKey(idx);
+          this._applyStatus = {
+            ok: 0,
+            note: "Channel key",
+            keys: [{ idx, name, key, note: "on the device" }],
+          };
+        } catch (err) {
+          this._applyStatus = {
+            ok: 0,
+            fail: 1,
+            errors: [`Could not read the key: ${err?.message || err}`],
+          };
+        }
+        this._renderSettingsPanel();
+      });
+    });
 
     // Stale-entity cleanup actions (channels tab)
     root.querySelectorAll('[data-action="hide-orphan"]').forEach((btn) => {
@@ -7160,76 +6954,25 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
           this._renderSettingsPanel();
           this._renderSidebar();
         } catch (err) {
-          alert(`Failed to delete ${entityId}: ${err?.message || err}`);
+          this._toast(`Failed to delete ${entityId}: ${err?.message || err}`);
           btn.disabled = false;
           btn.textContent = prevText;
         }
       });
     });
 
-    // Device contact management — add / remove / refresh
-    root
-      .querySelectorAll('[data-action="add-contact-device"]')
-      .forEach((btn) => {
-        btn.addEventListener("click", async () => {
-          const pk = btn.dataset.pk;
-          if (!pk) return;
-          btn.disabled = true;
-          const prev = btn.textContent;
-          btn.textContent = "Adding…";
-          const res = await this._addContactToDevice(pk);
-          if (res.ok) {
-            this._contactStatus = {
-              cls: "ok",
-              text: `Added contact ${pk.slice(0, 12)} to the device.`,
-            };
-            this._toast(`📇 Contact added`, "ok");
-          } else {
-            this._contactStatus = {
-              cls: "err",
-              text: `Failed to add ${pk}: ${res.error}`,
-            };
-            this._toast(`Add failed: ${res.error}`, "err");
-          }
-          btn.disabled = false;
-          btn.textContent = prev;
-          this._renderSettingsPanel();
+    this._mountContactLists(root);
+    root.querySelectorAll("[data-prune]").forEach((btn) => {
+      const kind = btn.dataset.prune;
+      this._updatePruneButton(kind);
+      btn.addEventListener("click", () => this._pruneContacts(kind));
+      root
+        .querySelector(`[data-prune-days="${kind}"]`)
+        ?.addEventListener("input", (e) => {
+          this._pruneDays[kind] = e.target.value;
+          this._updatePruneButton(kind);
         });
-      });
-    root
-      .querySelectorAll('[data-action="remove-contact-device"]')
-      .forEach((btn) => {
-        btn.addEventListener("click", async () => {
-          const pk = btn.dataset.pk;
-          if (!pk) return;
-          if (
-            !confirm(
-              `Remove contact ${pk.slice(0, 12)} from the device?\n\nThis removes it from the radio's saved contact list. Discovered advert data is preserved — you can re-add it later if the contact still beacons.`,
-            )
-          )
-            return;
-          btn.disabled = true;
-          const prev = btn.textContent;
-          btn.textContent = "Removing…";
-          const res = await this._removeContactFromDevice(pk);
-          if (res.ok) {
-            this._contactStatus = {
-              cls: "ok",
-              text: `Removed contact ${pk.slice(0, 12)} from the device.`,
-            };
-            this._toast(`📇 Contact removed`, "ok");
-          } else {
-            this._contactStatus = {
-              cls: "err",
-              text: `Failed to remove ${pk}: ${res.error}`,
-            };
-            this._toast(`Remove failed: ${res.error}`, "err");
-          }
-          btn.disabled = false;
-          btn.textContent = prev;
-          this._renderSettingsPanel();
-        });
-      });
+    });
     const refreshBtn = root.querySelector('[data-action="refresh-contacts"]');
     if (refreshBtn)
       refreshBtn.addEventListener("click", async () => {
@@ -7257,7 +7000,7 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
       try {
         await fn();
       } catch (err) {
-        this._toast(`✗ ${err?.message || err}`, "err");
+        this._toast(`✗ ${err?.message || err}`);
       }
       btn.disabled = false;
       btn.textContent = prev;
@@ -7276,9 +7019,11 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
         async () => {
           const val = root.querySelector("#device-name-input")?.value?.trim();
           if (!val) return;
-          await cmd(`set name ${val}`);
+          if (utf8Bytes(val) > MC_MAX_NAME_BYTES)
+            throw new Error(`Name is longer than ${MC_MAX_NAME_BYTES} bytes`);
+          await cmd(`set_name ${quoteArg(val)}`);
           this._deviceSettings.deviceName = val;
-          this._toast(`✓ Name set to "${val}"`, "ok");
+          this._toast(`✓ Name set to "${val}"`);
         },
       ),
     );
@@ -7289,7 +7034,7 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
       if (pk)
         navigator.clipboard
           .writeText(pk)
-          .then(() => this._toast("✓ Public key copied", "ok"))
+          .then(() => this._toast("✓ Public key copied"))
           .catch(() => {});
     });
 
@@ -7301,17 +7046,26 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
         const sf = root.querySelector("#radio-sf")?.value;
         const cr = root.querySelector("#radio-cr")?.value;
         if (!freq || !bw || !sf || !cr) {
-          this._toast("Fill all 4 radio fields", "err");
+          this._toast("Fill all 4 radio fields");
           return;
         }
-        await cmd(`set_radio ${freq},${bw},${sf},${cr}`);
+        // Without the repeat argument the firmware turns repeating off.
+        const repeat = root.querySelector("#radio-repeat")?.value;
+        if (repeat === "") {
+          this._toast("Choose whether to repeat");
+          return;
+        }
+        await cmd(
+          `set_radio ${freq} ${bw} ${sf} ${cr}${repeat != null ? ` ${repeat}` : ""}`,
+        );
+        if (repeat != null) this._deviceSettings.repeat = repeat === "1";
         Object.assign(this._deviceSettings, {
           radioFreq: parseFloat(freq),
           radioBw: parseFloat(bw),
           radioSf: parseInt(sf),
           radioCr: parseInt(cr),
         });
-        this._toast("✓ Radio params applied — reboot required", "ok");
+        this._toast("✓ Radio settings applied");
       }),
     );
 
@@ -7319,55 +7073,112 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
     root.querySelector("#tx-power-apply")?.addEventListener("click", () =>
       withBtn(root.querySelector("#tx-power-apply"), "Applying…", async () => {
         const val = root.querySelector("#tx-power")?.value;
-        if (!val) return;
+        if (val == null) return;
         await cmd(`set_tx_power ${val}`);
         this._deviceSettings.txPower = parseInt(val);
-        this._toast(`✓ TX power set to ${val} dBm`, "ok");
+        this._toast(`✓ TX power set to ${val} dBm`);
       }),
     );
 
-    // RX gain
-    root.querySelector("#rx-gain-apply")?.addEventListener("click", () =>
-      withBtn(root.querySelector("#rx-gain-apply"), "Applying…", async () => {
-        const val = root.querySelector("#rx-gain-select")?.value;
-        await cmd(`set radio.rxgain ${val}`);
-        this._deviceSettings.rxGain = val;
-        this._toast(`✓ RX gain set to ${val}`, "ok");
+    // Duty cycle / RX delay; the library takes both in thousandths
+    root.querySelector("#tuning-apply")?.addEventListener("click", () =>
+      withBtn(root.querySelector("#tuning-apply"), "Applying…", async () => {
+        const duty = parseFloat(root.querySelector("#tuning-duty")?.value);
+        const delay = parseFloat(root.querySelector("#tuning-rxdelay")?.value);
+        if (!(duty >= 1 && duty <= 100))
+          throw new Error("Duty cycle must be 1–100 %");
+        if (!(delay >= 0 && delay <= 20))
+          throw new Error("RX delay must be 0–20");
+        const af = Math.round(100000 / duty) - 1000;
+        const rx = Math.round(delay * 1000);
+        await cmd(`set_tuning ${rx} ${af}`);
+        this._deviceSettings.airtimeFactor = af;
+        this._deviceSettings.rxDelay = rx;
+        this._toast("✓ Duty cycle and RX delay applied");
       }),
     );
+
+    // Settings from DEVICE_SELECTS
+    root.querySelectorAll("[data-dev-apply]").forEach((btn) =>
+      btn.addEventListener("click", () =>
+        withBtn(btn, "Applying…", async () => {
+          const d = DEVICE_SELECTS.find((x) => x.key === btn.dataset.devApply);
+          const raw = root.querySelector(`[data-dev-select="${d.key}"]`).value;
+          if (raw === "") throw new Error("Choose a value");
+          if (d.cli) await this._execCli(`set ${d.cli} ${raw}`);
+          else await cmd(`${d.command} ${raw}`);
+          this._deviceSettings[d.key] = d.cli ? raw : Number(raw);
+          this._toast(`✓ ${d.label} applied`);
+        }),
+      ),
+    );
+
+    // Auto-add contacts
+    root.querySelector("#autoadd-apply")?.addEventListener("click", () =>
+      withBtn(root.querySelector("#autoadd-apply"), "Applying…", async () => {
+        let flags = this._deviceSettings.autoAdd;
+        root.querySelectorAll("[data-autoadd-bit]").forEach((box) => {
+          const bit = Number(box.dataset.autoaddBit);
+          flags = box.checked ? flags | bit : flags & ~bit;
+        });
+        const hopsEl = root.querySelector("#autoadd-hops");
+        const hops = hopsEl ? Number(hopsEl.value) : null;
+        if (hops != null && !(Number.isInteger(hops) && hops >= 0 && hops <= 64))
+          throw new Error("Hop limit must be 0–64");
+        // Call syntax: meshcore-ha passes a second plain argument as text,
+        // which the library rejects.
+        await cmd(
+          `set_autoadd_config(${flags}${hops != null ? `, ${hops}` : ""})`,
+        );
+        this._deviceSettings.autoAdd = flags;
+        if (hops != null) this._deviceSettings.autoAddHops = hops;
+        this._toast("✓ Auto-add settings applied");
+      }),
+    );
+
+    // Board and sensor settings
+    root.querySelectorAll("[data-custom-var-apply]").forEach((btn, i) =>
+      btn.addEventListener("click", () =>
+        withBtn(btn, "Applying…", async () => {
+          const key = btn.dataset.customVarApply;
+          const val = root.querySelectorAll("[data-custom-var]")[i].value.trim();
+          if (!val) throw new Error("Enter a value");
+          await cmd(`set_custom_var ${quoteArg(key)} ${quoteArg(val)}`);
+          this._deviceSettings.customVars[key] = val;
+          this._toast(`✓ ${key} applied`);
+        }),
+      ),
+    );
+
+    // Reboot
+    const rebootBtn = root.querySelector("#device-reboot-btn");
+    rebootBtn?.addEventListener("click", () => {
+      if (
+        !confirm(
+          "Reboot the companion? Home Assistant loses the connection until it is back.",
+        )
+      )
+        return;
+      withBtn(rebootBtn, "Rebooting…", async () => {
+        await cmd("reboot");
+        this._toast("↻ Companion is rebooting");
+      });
+    });
 
     // Location
     root.querySelector("#loc-apply")?.addEventListener("click", () =>
       withBtn(root.querySelector("#loc-apply"), "Applying…", async () => {
         const lat = root.querySelector("#loc-lat")?.value;
         const lon = root.querySelector("#loc-lon")?.value;
-        if (lat === "" || lon === "") {
-          this._toast("Enter both lat and lon", "err");
+        if (lat == null || lon == null) {
+          this._toast("Enter both lat and lon");
           return;
         }
-        await cmd(`set lat ${lat}`);
-        await cmd(`set lon ${lon}`);
+        await cmd(`set_coords ${lat} ${lon}`);
         this._deviceSettings.lat = parseFloat(lat);
         this._deviceSettings.lon = parseFloat(lon);
-        this._toast("✓ Location updated", "ok");
+        this._toast("✓ Location updated");
       }),
-    );
-
-    // Path hash mode
-    root.querySelector("#path-hash-mode-apply")?.addEventListener("click", () =>
-      withBtn(
-        root.querySelector("#path-hash-mode-apply"),
-        "Applying…",
-        async () => {
-          const val = parseInt(
-            root.querySelector("#path-hash-mode-select")?.value ?? "0",
-            10,
-          );
-          await cmd(`set path.hash.mode ${val}`);
-          this._deviceSettings.pathHashMode = val;
-          this._toast(`✓ Path hash mode set to ${val}`, "ok");
-        },
-      ),
     );
 
     // Time sync
@@ -7377,12 +7188,22 @@ ${subLabel ? `<text x="${p.x.toFixed(1)}" y="${(p.y + 21).toFixed(1)}" text-anch
       withBtn(timeSyncBtn, "Syncing…", async () => {
         if (timeSyncStatus) timeSyncStatus.textContent = "";
         const ts = Math.floor(Date.now() / 1000);
-        await cmd(`set_time ${ts}`);
+        try {
+          await cmd(`set_time ${ts}`);
+        } catch (err) {
+          // The firmware refuses to set its clock back.
+          const secs = Number((await cmd("get_time").catch(() => null))?.time);
+          if (secs > ts + 5)
+            throw new Error(
+              `The device clock is ahead (${new Date(secs * 1000).toLocaleString()}) and cannot be set back. Disconnect its power, including any battery, then connect it again.`,
+            );
+          throw err;
+        }
         if (timeSyncStatus) {
           timeSyncStatus.textContent = "✓ Synced";
           timeSyncStatus.style.color = "var(--success-color, #4ade80)";
         }
-        this._toast("⏱ Device time synced", "ok");
+        this._toast("⏱ Device time synced");
       }),
     );
   }
@@ -7514,7 +7335,7 @@ class MeshcorePanel extends MeshcoreChatCard {
       const href =
         base + this._routeToPath({ pane, tab: this._settingsTab });
       return `<a class="app-tab${p === pane ? " active" : ""}" href="${esc(href)}" data-pane="${pane}">
-          <ha-icon icon="${icon}"></ha-icon><span>${label}</span>${badge ? `<span class="top-tab-badge">${badge}</span>` : ""}
+          <ha-icon icon="${icon}"></ha-icon><span>${label}</span>${badge ? `<span class="tab-badge">${badge}</span>` : ""}
         </a>`;
     };
     return `<div class="app-bar">
@@ -7546,7 +7367,11 @@ class MeshcorePanel extends MeshcoreChatCard {
   _mountNavButtons() {
     const nav = this.shadowRoot.getElementById("app-nav");
     if (!nav) return;
-    nav.innerHTML = `<button class="app-icon-btn app-back" title="Back" aria-label="Back"><ha-icon icon="mdi:arrow-left"></ha-icon></button>`;
+    nav.innerHTML = iconButton(
+      "mdi:arrow-left",
+      "Back",
+      'class="app-back"',
+    );
     nav
       .querySelector(".app-back")
       .addEventListener("click", () => this._goBack());
@@ -7558,11 +7383,9 @@ class MeshcorePanel extends MeshcoreChatCard {
       menu.narrow = this._haNarrow;
     } else {
       // Not loaded yet when the panel is the first page opened.
-      menu = document.createElement("button");
-      menu.className = "app-icon-btn";
-      menu.title = "Sidebar";
-      menu.setAttribute("aria-label", "Sidebar");
-      menu.innerHTML = `<ha-icon icon="mdi:menu"></ha-icon>`;
+      const tpl = document.createElement("template");
+      tpl.innerHTML = iconButton("mdi:menu", "Sidebar");
+      menu = tpl.content.firstChild;
       menu.hidden =
         !this._haNarrow && this._hass?.dockedSidebar !== "always_hidden";
       menu.addEventListener("click", () =>
@@ -7589,352 +7412,149 @@ if (!customElements.get("meshcore-panel"))
  *  Visual editor for the Lovelace UI editor (getConfigElement target)  *
  * ==================================================================== */
 
-const EDITOR_STYLE = `
-  :host { display: block; font-family: 'Inter', 'Segoe UI', system-ui, sans-serif; }
-  .ed { display: flex; flex-direction: column; gap: 14px; padding: 4px 2px 8px; }
-  .ed h4 {
-    margin: 8px 0 2px; font-size: 13px; font-weight: 700;
-    color: var(--primary-text-color, #1f2937);
-    letter-spacing: 0.02em;
-  }
-  .ed .help {
-    font-size: 12px; color: var(--secondary-text-color, #64748b); line-height: 1.4;
-    margin-top: -4px;
-  }
-  .ed label {
-    display: flex; flex-direction: column; gap: 4px;
-    font-size: 12px; font-weight: 600;
-    color: var(--secondary-text-color, #64748b);
-  }
-  .ed .row { display: flex; gap: 10px; flex-wrap: wrap; }
-  .ed .row > label { flex: 1 1 160px; }
-  .ed input[type="text"], .ed input[type="number"], .ed select {
-    background: var(--card-background-color, #fff);
-    border: 1px solid var(--divider-color, #e5e7eb);
-    border-radius: 6px;
-    padding: 7px 10px;
-    color: var(--primary-text-color, #1f2937);
-    font-size: 13px;
-    outline: none;
-    font-family: inherit;
-  }
-  .ed input:focus, .ed select:focus {
-    border-color: var(--primary-color, #03a9f4);
-  }
-  .ed input[type="checkbox"] {
-    accent-color: var(--primary-color, #03a9f4);
-    width: 16px; height: 16px;
-  }
-  .ed .checkbox-row {
-    flex-direction: row; align-items: center; gap: 8px;
-  }
-  .ed hr { border: none; border-top: 1px solid var(--divider-color, #e5e7eb); margin: 4px 0; }
-  .ed .list { display: flex; flex-direction: column; gap: 6px; }
-  .ed .item {
-    display: grid;
-    grid-template-columns: 70px 1fr auto;
-    gap: 6px;
-    align-items: center;
-  }
-  .ed .item.contact { grid-template-columns: 160px 1fr auto; }
-  .ed .item input { width: 100%; }
-  .ed .item .x {
-    background: none; border: none; color: var(--secondary-text-color, #64748b);
-    cursor: pointer; font-size: 18px; padding: 0 6px;
-  }
-  .ed .item .x:hover { color: #ef4444; }
-  .ed .add-row {
-    background: var(--card-background-color, #fff);
-    border: 1px dashed var(--divider-color, #e5e7eb);
-    color: var(--secondary-text-color, #64748b);
-    padding: 6px;
-    border-radius: 6px;
-    cursor: pointer;
-    font-size: 12px;
-    font-weight: 600;
-    font-family: inherit;
-  }
-  .ed .add-row:hover { color: var(--primary-color, #03a9f4); border-color: var(--primary-color, #03a9f4); }
-`;
+class MeshcoreChatCardEditor extends NativeCardEditor {
+  labels = {
+    device_prefix: "Device pubkey prefix",
+    entry_id: "MeshCore device",
+    default_pane: "Default tab",
+    history_hours: "History",
+    max_messages: "Max messages per chat",
+    max_message_bytes: "Max message bytes",
+    height: "Card height",
+    compact: "Compact row spacing",
+    channels: "Channel names",
+    contacts: "Pinned contacts",
+  };
+  helpers = {
+    device_prefix: "First 6 hex characters. Auto-detected when empty.",
+    entry_id: "Only needed with more than one MeshCore device.",
+    max_message_bytes:
+      "auto, or a number of UTF-8 bytes. Auto is 160, minus your node name and 2 for channel messages.",
+    height: "Pixels or any CSS length, e.g. 800 or 80vh. Empty is 600px.",
+    channels:
+      "Overrides the names of discovered channels. To create a channel on the device, use Settings → Channels in the card.",
+    contacts: "Shows a contact in the chat list under a name of your choice.",
+  };
 
-class MeshcoreChatCardEditor extends HTMLElement {
-  constructor() {
-    super();
-    this.attachShadow({ mode: "open" });
-    this._config = {};
+  schema() {
+    const box = (min, max, unit) => ({
+      number: { min, max, mode: "box", unit_of_measurement: unit },
+    });
+    return [
+      {
+        name: "",
+        type: "grid",
+        schema: [
+          { name: "device_prefix", selector: { text: {} } },
+          {
+            name: "entry_id",
+            selector: { config_entry: { integration: "meshcore" } },
+          },
+          {
+            name: "default_pane",
+            selector: {
+              select: {
+                mode: "dropdown",
+                options: [
+                  { value: "chats", label: "Chats" },
+                  { value: "nodes", label: "Nodes" },
+                ],
+              },
+            },
+          },
+          { name: "history_hours", selector: box(1, 720, "h") },
+          { name: "max_messages", selector: box(20, 2000) },
+          { name: "max_message_bytes", selector: { text: {} } },
+        ],
+      },
+      { name: "height", selector: { text: {} } },
+      { name: "compact", selector: { boolean: {} } },
+      {
+        name: "channels",
+        selector: {
+          object: {
+            multiple: true,
+            label_field: "name",
+            description_field: "idx",
+            fields: {
+              idx: { label: "Index", required: true, selector: box(0, 255) },
+              name: { label: "Name", required: true, selector: { text: {} } },
+            },
+          },
+        },
+      },
+      {
+        name: "contacts",
+        selector: {
+          object: {
+            multiple: true,
+            label_field: "name",
+            description_field: "pubkey_prefix",
+            fields: {
+              pubkey_prefix: {
+                label: "Public key prefix",
+                required: true,
+                selector: { text: {} },
+              },
+              name: {
+                label: "Display name",
+                required: true,
+                selector: { text: {} },
+              },
+            },
+          },
+        },
+      },
+    ];
   }
 
-  setConfig(config) {
-    // Preserve `type` (and any other top-level keys we don't manage) so the
-    // emitted config-changed event always carries them — Lovelace rejects
-    // configs without `type` ("Nie wprowadzono typu." / "No type provided").
-    this._originalConfig = config ? { ...config } : {};
-    this._config = {
-      node_name: config?.node_name || "",
-      device_prefix: config?.device_prefix || "",
-      entry_id: config?.entry_id || "",
-      max_messages: Number(config?.max_messages) || 200,
-      history_hours: Number(config?.history_hours) || 24,
-      default_pane: config?.default_pane === "nodes" ? "nodes" : "chats",
-      compact: !!config?.compact,
-      height: config?.height ?? "",
-      max_message_bytes: parseMaxMessageBytes(config?.max_message_bytes),
-      channels: Array.isArray(config?.channels)
-        ? config.channels.map((c) => ({ idx: c.idx, name: c.name || "" }))
-        : [],
-      contacts: Array.isArray(config?.contacts)
-        ? config.contacts.map((c) => ({
-            pubkey_prefix: c.pubkey_prefix || "",
-            name: c.name || "",
-          }))
-        : [],
+  toForm(c) {
+    return {
+      device_prefix: c.device_prefix || "",
+      entry_id: c.entry_id || "",
+      max_messages: Number(c.max_messages) || 200,
+      history_hours: Number(c.history_hours) || 24,
+      default_pane: c.default_pane === "nodes" ? "nodes" : "chats",
+      compact: !!c.compact,
+      height: String(c.height ?? ""),
+      max_message_bytes: String(parseMaxMessageBytes(c.max_message_bytes)),
+      channels: Array.isArray(c.channels) ? c.channels : [],
+      contacts: Array.isArray(c.contacts) ? c.contacts : [],
     };
-    // Skip re-render when setConfig was triggered by our own emit (dispatchEvent
-    // is synchronous, so _emitting is still true when Lovelace calls us back).
-    if (!this._emitting) this._render();
   }
 
-  set hass(hass) {
-    this._hass = hass;
-  }
-
-  _emit() {
-    // Strip empty arrays so the YAML stays clean. Start from the ORIGINAL
-    // config so we preserve `type` and any other top-level keys (e.g.
-    // `view_layout`, `visibility`, `card_mod` overrides) Lovelace expects
-    // to round-trip — the editor only owns the fields it explicitly renders.
-    const out = {
-      ...(this._originalConfig || {}),
-      ...this._config,
+  toConfig(d, out) {
+    out.type ||= "custom:meshcore-chat-card";
+    // Defaults and empty values are left out to keep the YAML short.
+    const set = (key, value, keep) => {
+      if (keep) out[key] = value;
+      else delete out[key];
     };
-    // Always force `type` to the canonical card identifier in case the
-    // original was missing it (e.g. fresh card insertion).
-    out.type =
-      (this._originalConfig && this._originalConfig.type) ||
-      "custom:meshcore-chat-card";
-    out.node_name = String(out.node_name || "").trim();
-    out.device_prefix = String(out.device_prefix || "")
-      .trim()
-      .toLowerCase();
-    out.entry_id = String(out.entry_id || "").trim();
-    if (!out.node_name) delete out.node_name;
-    if (!out.device_prefix) delete out.device_prefix;
-    if (!out.entry_id) delete out.entry_id;
-    if (!out.compact) delete out.compact;
-    if (out.default_pane === "chats") delete out.default_pane;
-    if (out.max_messages === 200) delete out.max_messages;
-    if (out.history_hours === 24) delete out.history_hours;
-    out.height = String(out.height ?? "").trim();
-    if (!out.height) delete out.height;
-    out.max_message_bytes = parseMaxMessageBytes(out.max_message_bytes);
-    if (out.max_message_bytes === "auto") delete out.max_message_bytes;
-
-    out.channels = (this._config.channels || [])
+    const str = (v) => String(v ?? "").trim();
+    const prefix = str(d.device_prefix).toLowerCase();
+    set("device_prefix", prefix, prefix);
+    set("entry_id", d.entry_id, d.entry_id);
+    set("default_pane", "nodes", d.default_pane === "nodes");
+    set("compact", true, d.compact);
+    set("height", str(d.height), str(d.height));
+    const max = Number(d.max_messages) || 200;
+    set("max_messages", max, max !== 200);
+    const hours = Number(d.history_hours) || 24;
+    set("history_hours", hours, hours !== 24);
+    const bytes = parseMaxMessageBytes(d.max_message_bytes);
+    set("max_message_bytes", bytes, bytes !== "auto");
+    const channels = (Array.isArray(d.channels) ? d.channels : [])
+      .map((c) => ({ idx: parseInt(c?.idx, 10), name: str(c?.name) }))
+      .filter((c) => c.idx >= 0 && c.name);
+    set("channels", channels, channels.length);
+    const contacts = (Array.isArray(d.contacts) ? d.contacts : [])
       .map((c) => ({
-        idx: parseInt(c.idx, 10),
-        name: String(c.name || "").trim(),
-      }))
-      .filter((c) => Number.isInteger(c.idx) && c.idx >= 0 && c.name);
-    if (!out.channels.length) delete out.channels;
-
-    out.contacts = (this._config.contacts || [])
-      .map((c) => ({
-        pubkey_prefix: String(c.pubkey_prefix || "")
-          .trim()
-          .toLowerCase(),
-        name: String(c.name || "").trim(),
+        pubkey_prefix: str(c?.pubkey_prefix).toLowerCase(),
+        name: str(c?.name),
       }))
       .filter((c) => c.pubkey_prefix.length >= 6 && c.name);
-    if (!out.contacts.length) delete out.contacts;
-
-    this._emitting = true;
-    this.dispatchEvent(
-      new CustomEvent("config-changed", {
-        detail: { config: out },
-        bubbles: true,
-        composed: true,
-      }),
-    );
-    this._emitting = false;
-  }
-
-  _capture() {
-    const root = this.shadowRoot;
-    const get = (n) => root.querySelector(`[name="${n}"]`);
-    const tx = [
-      "node_name",
-      "device_prefix",
-      "entry_id",
-      "height",
-      "max_message_bytes",
-    ];
-    for (const f of tx) {
-      const el = get(f);
-      if (el) this._config[f] = el.value;
-    }
-    const sel = get("default_pane");
-    if (sel) this._config.default_pane = sel.value;
-    const mm = get("max_messages");
-    if (mm) this._config.max_messages = Number(mm.value) || 200;
-    const hh = get("history_hours");
-    if (hh) this._config.history_hours = Number(hh.value) || 24;
-    const cb = get("compact");
-    if (cb) this._config.compact = cb.checked;
-
-    const chRows = root.querySelectorAll('[data-list="channels"] .item');
-    this._config.channels = Array.from(chRows).map((r) => ({
-      idx: r.querySelector('[name="idx"]')?.value,
-      name: r.querySelector('[name="name"]')?.value,
-    }));
-    const ctRows = root.querySelectorAll('[data-list="contacts"] .item');
-    this._config.contacts = Array.from(ctRows).map((r) => ({
-      pubkey_prefix: r.querySelector('[name="pubkey_prefix"]')?.value,
-      name: r.querySelector('[name="name"]')?.value,
-    }));
-  }
-
-  _render() {
-    const c = this._config || {};
-    const channels = (c.channels || [])
-      .map(
-        (ch, i) => `
-      <div class="item" data-row="${i}">
-        <input type="number" name="idx" min="0" max="255" value="${ch.idx ?? ""}" placeholder="idx" />
-        <input type="text" name="name" value="${esc(ch.name || "")}" placeholder="#channel-name" maxlength="32" />
-        <button class="x" data-rm-ch="${i}" title="Remove">×</button>
-      </div>`,
-      )
-      .join("");
-    const contacts = (c.contacts || [])
-      .map(
-        (ct, i) => `
-      <div class="item contact" data-row="${i}">
-        <input type="text" name="pubkey_prefix" value="${esc(ct.pubkey_prefix || "")}" placeholder="pubkey prefix" maxlength="64" />
-        <input type="text" name="name" value="${esc(ct.name || "")}" placeholder="display name" />
-        <button class="x" data-rm-ct="${i}" title="Remove">×</button>
-      </div>`,
-      )
-      .join("");
-
-    this.shadowRoot.innerHTML = `
-      <style>${EDITOR_STYLE}</style>
-      <div class="ed">
-        <h4>Identity</h4>
-        <div class="row">
-          <label>Device pubkey prefix
-            <input type="text" name="device_prefix" value="${esc(c.device_prefix || "")}" placeholder="auto-detect" maxlength="12" />
-          </label>
-          <label>Entry ID
-            <input type="text" name="entry_id" value="${esc(c.entry_id || "")}" placeholder="optional" />
-          </label>
-        </div>
-        <div class="help">All three fields auto-detect when left blank. Entry ID is only needed if multiple MeshCore devices are configured.</div>
-
-        <hr/>
-        <h4>Display</h4>
-        <div class="row">
-          <label>Default tab
-            <select name="default_pane">
-              <option value="chats" ${c.default_pane !== "nodes" ? "selected" : ""}>Chats</option>
-              <option value="nodes" ${c.default_pane === "nodes" ? "selected" : ""}>Nodes</option>
-            </select>
-          </label>
-          <label>History (hours)
-            <input type="number" name="history_hours" min="1" max="720" value="${c.history_hours || 24}" />
-          </label>
-          <label>Max messages / chat
-            <input type="number" name="max_messages" min="20" max="2000" value="${c.max_messages || 200}" />
-          </label>
-        </div>
-        <label>Card height
-          <input type="text" name="height" value="${esc(c.height ?? "")}" placeholder="e.g. 800, 80vh, 100% (default 600px)" />
-        </label>
-        <div class="help">Number = pixels. Or any CSS length: <code>800px</code>, <code>80vh</code>, <code>100%</code>, <code>min(80vh, 1000px)</code>. Empty = 600&nbsp;px.</div>
-        <label class="checkbox-row">
-          <input type="checkbox" name="compact" ${c.compact ? "checked" : ""} />
-          Compact row spacing
-        </label>
-        <label>Max message bytes
-          <input type="text" name="max_message_bytes" value="${esc(String(c.max_message_bytes ?? "auto"))}" placeholder="auto" />
-        </label>
-        <div class="help"><code>auto</code> or a number of UTF-8 bytes (e.g. <code>130</code>). Auto = 160, minus your node name and 2 for channel messages.</div>
-
-        <hr/>
-        <h4>Channels</h4>
-        <div class="help">
-          List channels you want to pin. The card discovers channels from binary
-          sensors automatically — these entries override / pin display names.
-          To create a new channel on the device, use the gear → Channels tab
-          inside the card and click <b>Apply to device</b>.
-        </div>
-        <div class="list" data-list="channels">
-          ${channels}
-          <button type="button" class="add-row" data-action="add-ch">+ Add channel</button>
-        </div>
-
-        <hr/>
-        <h4>Pinned contacts</h4>
-        <div class="help">Pin DM contacts in the sidebar with a chosen display name.</div>
-        <div class="list" data-list="contacts">
-          ${contacts}
-          <button type="button" class="add-row" data-action="add-ct">+ Add contact</button>
-        </div>
-      </div>
-    `;
-
-    const root = this.shadowRoot;
-    root.querySelectorAll("input, select").forEach((el) => {
-      const ev = el.type === "checkbox" ? "change" : "input";
-      el.addEventListener(ev, () => {
-        this._capture();
-        this._emit();
-      });
-    });
-    root.querySelectorAll("[data-rm-ch]").forEach((b) =>
-      b.addEventListener("click", () => {
-        this._capture();
-        this._config.channels.splice(parseInt(b.dataset.rmCh, 10), 1);
-        this._render();
-        this._emit();
-      }),
-    );
-    root.querySelectorAll("[data-rm-ct]").forEach((b) =>
-      b.addEventListener("click", () => {
-        this._capture();
-        this._config.contacts.splice(parseInt(b.dataset.rmCt, 10), 1);
-        this._render();
-        this._emit();
-      }),
-    );
-    root
-      .querySelector('[data-action="add-ch"]')
-      ?.addEventListener("click", () => {
-        this._capture();
-        const used = new Set(
-          (this._config.channels || [])
-            .map((c) => parseInt(c.idx, 10))
-            .filter((n) => !isNaN(n)),
-        );
-        let next = 0;
-        while (used.has(next)) next++;
-        this._config.channels = [
-          ...(this._config.channels || []),
-          { idx: next, name: "" },
-        ];
-        this._render();
-        this._emit();
-      });
-    root
-      .querySelector('[data-action="add-ct"]')
-      ?.addEventListener("click", () => {
-        this._capture();
-        this._config.contacts = [
-          ...(this._config.contacts || []),
-          { pubkey_prefix: "", name: "" },
-        ];
-        this._render();
-        this._emit();
-      });
+    set("contacts", contacts, contacts.length);
+    return out;
   }
 }
 
