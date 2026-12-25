@@ -1071,8 +1071,8 @@ class MeshcoreRepeaterCard extends HTMLElement {
       if (selfLat && selfLon && n.lat && n.lon) {
         paths.push({
           points: [
-            { latitude: selfLat, longitude: selfLon },
-            { latitude: n.lat, longitude: n.lon },
+            { point: [Number(selfLat), Number(selfLon)], timestamp: new Date() },
+            { point: [Number(n.lat), Number(n.lon)], timestamp: new Date() },
           ],
           color,
           radius: 2,
