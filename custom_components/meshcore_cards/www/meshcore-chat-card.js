@@ -1992,6 +1992,16 @@ class MeshcoreChatCard extends HTMLElement {
       }
     }
     if (!this._devicePrefix) return;
+    // The constructor reads the default key before HA identifies the radio.
+    // Restore sidebar pins from the same per-radio key used at save time.
+    if (this._pinsLoadedFor !== this._devicePrefix) {
+      this._pinsLoadedFor = this._devicePrefix;
+      const { contacts } = this._loadSettings();
+      if (Array.isArray(contacts)) {
+        this._settings.contacts = contacts;
+        this._config.contacts = contacts;
+      }
+    }
     this._resolveEntryId();
     this._loadScopeStateIfNeeded();
     // If prefix was just discovered and active chat history hasn't loaded yet,
